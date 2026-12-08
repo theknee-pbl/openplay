@@ -589,7 +589,7 @@ export default function App() {
         pair1: altP1,
         pair2: altP2,
         isAlternateSwap: true,
-        swapNote: 'Alt Swap (A↔A / B↔B) • Repeat Avoided',
+        swapNote: '',
         repeatCount: 0
       };
     }
@@ -603,7 +603,7 @@ export default function App() {
         pair1: altP1,
         pair2: altP2,
         isAlternateSwap: true,
-        swapNote: 'Alt Swap (A↔A / B↔B) • Min Repeats',
+        swapNote: '',
         repeatCount: altRepeatCount
       };
     }

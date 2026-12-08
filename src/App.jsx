@@ -40,79 +40,384 @@ const getPairKey = (player1, player2) => {
     .join('::');
 };
 
+/**
+ * Returns a shuffled shallow copy of an array using Fisher-Yates.
+ */
+const shuffleArray = (arr) => {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+};
+
+/**
+ * Returns valid playoff team advancement counts based on total qualifying teams.
+ * - For 14 players (7 teams), all 7 teams advance to playoff rounds.
+ * - For smaller rosters (< 8 teams), supports all teams or even subsets (down to 2).
+ * - For 8+ teams, supports 2, 4, 6, or 8 teams.
+ */
+const getValidPlayoffSizes = (numTeams) => {
+  if (numTeams <= 2) return [numTeams];
+  if (numTeams === 7) return [7];
+  const candidates = [2, 4, 6, 8].filter(size => size <= numTeams);
+  if (!candidates.includes(numTeams) && numTeams < 8) {
+    candidates.push(numTeams);
+  }
+  return Array.from(new Set(candidates)).sort((a, b) => a - b);
+};
+
+/**
+ * Picks a sensible default playoff team count for a given number of qualifying teams.
+ */
+const getDefaultPlayoffSize = (numTeams) => {
+  if (numTeams === 7) return 7;
+  if (numTeams >= 8) return 8;
+  return numTeams;
+};
+
+/**
+ * Returns the maximum qualifying games per team allowed in setup.
+ */
+const getMaxQualifyingGamesPerTeam = (numTeams) => {
+  return Math.max(1, Math.min(20, numTeams * 2));
+};
+
+/**
+ * Builds a qualifying schedule where each of the N teams plays `gamesPerTeam` matches.
+ * Prioritizes non-repeating opponents first, and falls back to repeating matchups
+ * only when a strictly non-repeating schedule cannot be formed.
+ */
+const buildQualifyingSchedule = (qualifyingTeams, gamesPerTeam) => {
+  const numTeams = qualifyingTeams.length;
+  const maxAllowed = getMaxQualifyingGamesPerTeam(numTeams);
+  if (numTeams < 2 || gamesPerTeam < 1 || gamesPerTeam > maxAllowed) {
+    return null;
+  }
+
+  // Total team-match appearances = numTeams * gamesPerTeam.
+  // If odd (e.g. 3 teams * 1 game = 3), floor to even match slots and distribute remaining games cleanly.
+  const totalAppearances = numTeams * gamesPerTeam;
+  const totalMatchSlots = Math.floor(totalAppearances / 2);
+  const matchesPerRound = Math.floor(numTeams / 2);
+  const fullRoundsCount = Math.floor(totalMatchSlots / matchesPerRound);
+  const leftoverMatchesCount = totalMatchSlots % matchesPerRound;
+
+  const oppositionHistory = {};
+  const byeHistory = {};
+  const gamesPlayedCount = {};
+  qualifyingTeams.forEach(t => {
+    oppositionHistory[t.id] = new Set();
+    byeHistory[t.id] = 0;
+    gamesPlayedCount[t.id] = 0;
+  });
+
+  // Helper to solve a set of `targetMatchCount` disjoint pairs where each team appears at most once.
+  // When `allowRepeats` is true, picks the opponent with the fewest prior meetings so repeats are minimized.
+  const solveDisjointPairSet = (targetMatchCount, preferredByeId = null, allowRepeats = false) => {
+    const candidateTeams = qualifyingTeams.filter(t => {
+      if (preferredByeId && t.id === preferredByeId) return false;
+      return gamesPlayedCount[t.id] < gamesPerTeam;
+    });
+
+    if (candidateTeams.length < targetMatchCount * 2) {
+      return null;
+    }
+
+    for (let attempt = 0; attempt < 250; attempt++) {
+      const pool = shuffleArray([...candidateTeams]);
+      const pickedPairs = [];
+      const usedIds = new Set();
+      let failed = false;
+
+      pool.sort((a, b) => {
+        const remA = gamesPerTeam - gamesPlayedCount[a.id];
+        const remB = gamesPerTeam - gamesPlayedCount[b.id];
+        if (remB !== remA) return remB - remA;
+        return Math.random() - 0.5;
+      });
+
+      while (pickedPairs.length < targetMatchCount && pool.length > 0) {
+        const t1 = pool.shift();
+        if (!t1 || usedIds.has(t1.id) || gamesPlayedCount[t1.id] >= gamesPerTeam) continue;
+
+        const nonRepeatOpponents = pool.filter(
+          t2 =>
+            !usedIds.has(t2.id) &&
+            gamesPlayedCount[t2.id] < gamesPerTeam &&
+            !oppositionHistory[t1.id].has(t2.id)
+        );
+
+        let possibleOpponents = nonRepeatOpponents;
+        if (possibleOpponents.length === 0) {
+          if (!allowRepeats) {
+            failed = true;
+            break;
+          }
+          possibleOpponents = pool.filter(
+            t2 => !usedIds.has(t2.id) && gamesPlayedCount[t2.id] < gamesPerTeam
+          );
+        }
+
+        if (possibleOpponents.length === 0) {
+          failed = true;
+          break;
+        }
+
+        possibleOpponents.sort((a, b) => {
+          const remA = gamesPerTeam - gamesPlayedCount[a.id];
+          const remB = gamesPerTeam - gamesPlayedCount[b.id];
+          if (remB !== remA) return remB - remA;
+          return Math.random() - 0.5;
+        });
+
+        const t2 = possibleOpponents[0];
+        const idxT2 = pool.findIndex(item => item.id === t2.id);
+        if (idxT2 !== -1) pool.splice(idxT2, 1);
+
+        usedIds.add(t1.id);
+        usedIds.add(t2.id);
+        pickedPairs.push([t1, t2]);
+      }
+
+      if (!failed && pickedPairs.length === targetMatchCount) {
+        return pickedPairs;
+      }
+    }
+
+    return null;
+  };
+
+  const tryBuildWithRepeatMode = (allowRepeats) => {
+    const localOpp = {};
+    const localBye = {};
+    const localCount = {};
+    qualifyingTeams.forEach(t => {
+      localOpp[t.id] = new Set();
+      localBye[t.id] = 0;
+      localCount[t.id] = 0;
+    });
+
+    // Swap active trackers into closure helpers by temporarily assigning
+    const origOpp = Object.assign({}, oppositionHistory);
+    const origBye = Object.assign({}, byeHistory);
+    const origCount = Object.assign({}, gamesPlayedCount);
+
+    qualifyingTeams.forEach(t => {
+      oppositionHistory[t.id] = localOpp[t.id];
+      byeHistory[t.id] = localBye[t.id];
+      gamesPlayedCount[t.id] = localCount[t.id];
+    });
+
+    const restore = () => {
+      qualifyingTeams.forEach(t => {
+        oppositionHistory[t.id] = origOpp[t.id];
+        byeHistory[t.id] = origBye[t.id];
+        gamesPlayedCount[t.id] = origCount[t.id];
+      });
+    };
+
+    const generatedRounds = [];
+    let matchCounter = 1;
+    let hadRepeatedMatchup = false;
+
+    for (let r = 1; r <= fullRoundsCount; r++) {
+      let byeTeam = null;
+      if (numTeams % 2 === 1) {
+        const sortedForBye = shuffleArray([...qualifyingTeams]).sort((a, b) => {
+          if (gamesPlayedCount[a.id] !== gamesPlayedCount[b.id]) {
+            return gamesPlayedCount[b.id] - gamesPlayedCount[a.id];
+          }
+          if (byeHistory[a.id] !== byeHistory[b.id]) {
+            return byeHistory[a.id] - byeHistory[b.id];
+          }
+          return Math.random() - 0.5;
+        });
+        byeTeam = sortedForBye[0] || null;
+      }
+
+      const pairs = solveDisjointPairSet(matchesPerRound, byeTeam ? byeTeam.id : null, allowRepeats);
+      if (!pairs) {
+        restore();
+        return null;
+      }
+
+      if (byeTeam) {
+        byeHistory[byeTeam.id] += 1;
+      }
+
+      const roundMatches = pairs.map(([t1, t2], idx) => {
+        if (oppositionHistory[t1.id].has(t2.id)) {
+          hadRepeatedMatchup = true;
+        }
+        oppositionHistory[t1.id].add(t2.id);
+        oppositionHistory[t2.id].add(t1.id);
+        gamesPlayedCount[t1.id] += 1;
+        gamesPlayedCount[t2.id] += 1;
+        const mNum = matchCounter++;
+        return {
+          id: `Q-R${r}-M${idx + 1}`,
+          matchNumber: mNum,
+          round: r,
+          team1Id: t1.id,
+          team2Id: t2.id,
+          games: createSeriesGames(`Q-R${r}-M${idx + 1}`, 1),
+          score1: '',
+          score2: ''
+        };
+      });
+
+      generatedRounds.push({
+        roundNumber: r,
+        byeTeamId: byeTeam ? byeTeam.id : null,
+        matches: roundMatches
+      });
+    }
+
+    if (leftoverMatchesCount > 0) {
+      const extraPairs = solveDisjointPairSet(leftoverMatchesCount, null, allowRepeats);
+      if (!extraPairs) {
+        restore();
+        return null;
+      }
+
+      const extraRoundNum = generatedRounds.length + 1;
+      const extraMatches = extraPairs.map(([t1, t2], idx) => {
+        if (oppositionHistory[t1.id].has(t2.id)) {
+          hadRepeatedMatchup = true;
+        }
+        oppositionHistory[t1.id].add(t2.id);
+        oppositionHistory[t2.id].add(t1.id);
+        gamesPlayedCount[t1.id] += 1;
+        gamesPlayedCount[t2.id] += 1;
+        return {
+          id: `Q-R${extraRoundNum}-M${idx + 1}`,
+          matchNumber: matchCounter++,
+          round: extraRoundNum,
+          team1Id: t1.id,
+          team2Id: t2.id,
+          games: createSeriesGames(`Q-R${extraRoundNum}-M${idx + 1}`, 1),
+          score1: '',
+          score2: ''
+        };
+      });
+
+      generatedRounds.push({
+        roundNumber: extraRoundNum,
+        byeTeamId: null,
+        matches: extraMatches
+      });
+    }
+
+    restore();
+    return {
+      rounds: generatedRounds,
+      hasRepeats: hadRepeatedMatchup
+    };
+  };
+
+  // First try strictly non-repeating schedule; if impossible, allow repeating matchups
+  const strictResult = tryBuildWithRepeatMode(false);
+  if (strictResult && strictResult.rounds.length > 0) {
+    return strictResult.rounds;
+  }
+
+  const fallbackResult = tryBuildWithRepeatMode(true);
+  if (fallbackResult && fallbackResult.rounds.length > 0) {
+    return fallbackResult.rounds;
+  }
+
+  return null;
+};
+
+/**
+ * Creates a Best-of-N series of game slots for a matchup.
+ */
+const createSeriesGames = (idPrefix, bestOf) => {
+  return Array.from({ length: bestOf }, (_, idx) => ({
+    id: `${idPrefix}-G${idx + 1}`,
+    gameNumber: idx + 1,
+    score1: '',
+    score2: ''
+  }));
+};
+
+/**
+ * Evaluates a series of games and returns win counts, winner side ('team1' | 'team2' | null),
+ * and cumulative point differentials.
+ */
+const evaluateSeries = (games = []) => {
+  let t1Wins = 0;
+  let t2Wins = 0;
+  let t1Points = 0;
+  let t2Points = 0;
+  let completedGames = 0;
+
+  games.forEach(g => {
+    const s1 = parseInt(g.score1, 10);
+    const s2 = parseInt(g.score2, 10);
+    if (g.score1 !== '' && g.score2 !== '' && !isNaN(s1) && !isNaN(s2) && s1 !== s2) {
+      completedGames += 1;
+      t1Points += s1;
+      t2Points += s2;
+      if (s1 > s2) t1Wins += 1;
+      else t2Wins += 1;
+    }
+  });
+
+  const winsNeeded = Math.max(1, Math.ceil((games.length || 1) / 2));
+  let winnerSide = null;
+  if (t1Wins >= winsNeeded && t1Wins > t2Wins) winnerSide = 'team1';
+  else if (t2Wins >= winsNeeded && t2Wins > t1Wins) winnerSide = 'team2';
+
+  return {
+    t1Wins,
+    t2Wins,
+    t1Points,
+    t2Points,
+    completedGames,
+    winsNeeded,
+    winnerSide
+  };
+};
+
 export default function App() {
   const [stage, setStage] = useState('setup'); // 'setup' | 'qualifying' | 'playoffs' | 'championship'
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Setup configuration state
-  const [totalPlayers, setTotalPlayers] = useState(24);
-  const [matchesPerTeam, setMatchesPerTeam] = useState(5);
-  const [bestOfCount, setBestOfCount] = useState(3); // Best of 1, 3, 5, 7
+  // Setup configuration state (supports 4 to 32 players, including 14 players / 7 teams)
+  const [totalPlayers, setTotalPlayers] = useState(14);
+  const [matchesPerTeam, setMatchesPerTeam] = useState(3);
+  const [playoffSize, setPlayoffSize] = useState(7);
+  const [playoffRoundsCount, setPlayoffRoundsCount] = useState(3);
+  const [playoffBestOf, setPlayoffBestOf] = useState(1);
+  const [bestOfCount, setBestOfCount] = useState(3);
 
   // Player Inputs array
-  const [playerInputs, setPlayerInputs] = useState(Array(24).fill(''));
+  const [playerInputs, setPlayerInputs] = useState(Array(14).fill(''));
 
   // Stage 1: Qualifying Teams & Schedule
   const [teams, setTeams] = useState([]);
   const [rounds, setRounds] = useState([]);
   const [activeRoundTab, setActiveRoundTab] = useState(1);
 
-  // Stage 2: 8-Team Playoffs & Semis State
-  const [playoffTeams, setPlayoffTeams] = useState([]); // 8 teams after adjacent rank partner swap (ranks 1..8)
-  const [playoffMatches, setPlayoffMatches] = useState([]); // 4 matches: [M1(1v8), M2(4v5), M3(2v7), M4(3v6)]
-  const [semiMatches, setSemiMatches] = useState([]); // 2 matches: [S1(1v4), S2(2v3)] after swapping winners of adjacent rank
+  // Stage 2: Playoffs & Semis State
+  // When playoffSize < 8, `playoffRoundTeams` holds the advancing teams and `playoffRoundMatches` holds randomized rounds.
+  // When playoffSize === 8, `playoffTeams` holds partner-swapped top 8 and `playoffMatches` holds the 4 bracket series.
+  const [playoffRoundTeams, setPlayoffRoundTeams] = useState([]);
+  const [playoffRoundMatches, setPlayoffRoundMatches] = useState([]);
+  const [activePlayoffRoundTab, setActivePlayoffRoundTab] = useState(1);
+
+  const [playoffTeams, setPlayoffTeams] = useState([]);
+  const [playoffMatches, setPlayoffMatches] = useState([]);
+  const [semiMatches, setSemiMatches] = useState([]);
 
   // Stage 3: Championship State
-  const [championshipTeams, setChampionshipTeams] = useState(null); // { team1, team2 } after swapping semi winners
+  const [championshipTeams, setChampionshipTeams] = useState(null); // { team1, team2 }
   const [championshipMatches, setChampionshipMatches] = useState([]);
 
-  // --- HANDLERS: Player & Series Configuration ---
-  const handlePlayerCountChange = (newCount) => {
-    if (newCount < 16 || newCount > 32 || newCount % 2 !== 0) return;
-    setTotalPlayers(newCount);
-
-    setPlayerInputs(prev => {
-      if (newCount > prev.length) {
-        return [...prev, ...Array(newCount - prev.length).fill('')];
-      }
-      return prev.slice(0, newCount);
-    });
-
-    const newNumTeams = newCount / 2;
-    const maxAllowed = newNumTeams - 1;
-    if (matchesPerTeam > maxAllowed) {
-      setMatchesPerTeam(Math.max(1, maxAllowed));
-    }
-    setErrorMsg('');
-  };
-
-  const handlePlayerChange = (index, value) => {
-    const updated = [...playerInputs];
-    updated[index] = value;
-    setPlayerInputs(updated);
-    if (errorMsg) setErrorMsg('');
-  };
-
-  const handleAutoFill = () => {
-    setPlayerInputs(Array(totalPlayers).fill('').map((_, i) => SAMPLE_NAMES[i % SAMPLE_NAMES.length]));
-    setErrorMsg('');
-  };
-
-  const handleClearInputs = () => {
-    setPlayerInputs(Array(totalPlayers).fill(''));
-    setErrorMsg('');
-  };
-
   // --- HELPERS ---
-  const shuffleArray = (arr) => {
-    const copy = [...arr];
-    for (let i = copy.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [copy[i], copy[j]] = [copy[j], copy[i]];
-    }
-    return copy;
-  };
-
   const generateRandomScores = (min = 11, max = 21) => {
     const s1 = Math.floor(Math.random() * (max - min + 1)) + min;
     let s2 = Math.floor(Math.random() * (max - min + 1)) + min;
@@ -123,8 +428,93 @@ export default function App() {
   };
 
   /**
-   * Builds a cumulative Set of normalized pair keys from all historical stages
-   * (Qualifying teams, 8-Team Playoff teams, and Semifinal teams).
+   * Generates a round of pairings for a list of teams (supports even and odd team counts;
+   * if odd, one team receives a rotating bye).
+   */
+  const buildSingleRoundPairings = (roundTeams, roundNumber, idPrefix, oppositionHistory, gamesPerMatch = 1) => {
+    const ordered = [...roundTeams];
+    let byeTeam = null;
+
+    if (ordered.length % 2 === 1) {
+      // Prefer a team that has had fewer byes or hasn't had a bye recently
+      const shuffledForBye = shuffleArray(ordered);
+      byeTeam = shuffledForBye[0];
+    }
+
+    const activeTeams = byeTeam
+      ? ordered.filter(t => t.id !== byeTeam.id)
+      : ordered;
+
+    let validPairs = null;
+    let attempts = 0;
+
+    while (!validPairs && attempts < 150) {
+      attempts++;
+      const pool = shuffleArray([...activeTeams]);
+      const pairs = [];
+      const matched = new Set();
+      let failed = false;
+
+      while (pool.length > 0) {
+        const t1 = pool.pop();
+        if (matched.has(t1.id)) continue;
+
+        // First try to find an opponent not yet faced in oppositionHistory
+        let eligible = pool.filter(
+          t2 => !matched.has(t2.id) && !(oppositionHistory[t1.id]?.has(t2.id))
+        );
+
+        // If all remaining opponents were already faced (e.g., high round counts), allow any unmatched team
+        if (eligible.length === 0) {
+          eligible = pool.filter(t2 => !matched.has(t2.id));
+        }
+
+        if (eligible.length === 0) {
+          failed = true;
+          break;
+        }
+
+        const t2 = eligible[Math.floor(Math.random() * eligible.length)];
+        matched.add(t1.id);
+        matched.add(t2.id);
+        pairs.push({ t1, t2 });
+      }
+
+      if (!failed && pairs.length === Math.floor(activeTeams.length / 2)) {
+        validPairs = pairs;
+      }
+    }
+
+    if (!validPairs) {
+      return null;
+    }
+
+    const matches = validPairs.map((pair, idx) => {
+      if (oppositionHistory[pair.t1.id]) oppositionHistory[pair.t1.id].add(pair.t2.id);
+      if (oppositionHistory[pair.t2.id]) oppositionHistory[pair.t2.id].add(pair.t1.id);
+
+      return {
+        id: `${idPrefix}-R${roundNumber}-M${idx + 1}`,
+        round: roundNumber,
+        team1Id: pair.t1.id,
+        team2Id: pair.t2.id,
+        games: createSeriesGames(`${idPrefix}-R${roundNumber}-M${idx + 1}`, gamesPerMatch),
+        // Keep legacy score1/score2 fields in sync for single-game convenience if needed
+        score1: '',
+        score2: ''
+      };
+    });
+
+    return {
+      roundNumber,
+      byeTeamId: byeTeam ? byeTeam.id : null,
+      matches
+    };
+  };
+
+  /**
+   * Builds a cumulative Set of normalized pair keys from historical stages
+   * so partner swaps avoid repeating earlier duos whenever possible.
    */
   const buildPastPartnershipsSet = ({
     includeQualifying = true,
@@ -147,6 +537,11 @@ export default function App() {
           history.add(getPairKey(t.playerA, t.playerB));
         }
       });
+      playoffRoundTeams.forEach(t => {
+        if (t?.playerA && t?.playerB) {
+          history.add(getPairKey(t.playerA, t.playerB));
+        }
+      });
     }
 
     if (includeSemis) {
@@ -165,12 +560,8 @@ export default function App() {
 
   /**
    * Resolves a single adjacent pair (t1, t2) while avoiding any partnership already in `pastPartnershipsSet`.
-   * 1. Checks standard cross-swap: (t1.A + t2.B) and (t2.A + t1.B)
-   * 2. If either is a repeat partnership, checks alternative cross-swap: (t1.A + t2.A) and (t1.B + t2.B)
-   * 3. Returns the chosen pairings alongside metadata indicating if an alternate swap was used.
    */
   const resolveAdjacentPair = (t1, t2, pastPartnershipsSet) => {
-    // Option 1: Standard A<->B cross-swap
     const stdP1 = [t1.playerA, t2.playerB];
     const stdP2 = [t2.playerA, t1.playerB];
     const stdHasRepeat =
@@ -187,7 +578,6 @@ export default function App() {
       };
     }
 
-    // Option 2: Alternative A<->A and B<->B cross-swap
     const altP1 = [t1.playerA, t2.playerA];
     const altP2 = [t1.playerB, t2.playerB];
     const altRepeatCount =
@@ -204,7 +594,6 @@ export default function App() {
       };
     }
 
-    // Fallback: pick whichever option yields fewer repeat partnerships
     const stdRepeatCount =
       (pastPartnershipsSet.has(getPairKey(stdP1[0], stdP1[1])) ? 1 : 0) +
       (pastPartnershipsSet.has(getPairKey(stdP2[0], stdP2[1])) ? 1 : 0);
@@ -229,9 +618,7 @@ export default function App() {
   };
 
   /**
-   * Swaps partners for adjacent ranked teams while checking `pastPartnershipsSet`
-   * so players who have already been partners are paired using alternative combinations.
-   * Also checks 4-team adjacent block rotations if a direct 2-team swap still contains a repeat.
+   * Swaps partners for adjacent ranked teams while checking `pastPartnershipsSet`.
    */
   const swapAdjacentRankPartners = (rankedList, idPrefix = 'PT', pastPartnershipsSet = new Set()) => {
     const swapped = [];
@@ -244,8 +631,6 @@ export default function App() {
       if (t1 && t2) {
         const directResult = resolveAdjacentPair(t1, t2, pastPartnershipsSet);
 
-        // If direct adjacent pair (i, i+1) still has a repeat AND a second adjacent pair (i+2, i+3) exists,
-        // evaluate 4-team adjacent block combinations to eliminate all repeat partnerships.
         const t3 = rankedList[i + 2];
         const t4 = rankedList[i + 3];
         if (directResult.repeatCount > 0 && t3 && t4) {
@@ -255,13 +640,9 @@ export default function App() {
             { name: t.playerB, teamIdx: idx }
           ]);
 
-          // Candidate 4-team block pairings where no player stays with their current teammate
-          // and adjacent proximity is preserved (e.g., (0,2)+(1,3) or cross-block (0-3) rotations)
           const blockPatterns = [
-            // Cross-block adjacent rotation: (t1↔t3) and (t2↔t4)
             [[0, 4], [1, 5], [2, 6], [3, 7]],
             [[0, 5], [1, 4], [2, 7], [3, 6]],
-            // Outer-inner adjacent block rotation: (t1↔t4) and (t2↔t3)
             [[0, 6], [1, 7], [2, 4], [3, 5]],
             [[0, 7], [1, 6], [2, 5], [3, 4]]
           ];
@@ -308,8 +689,7 @@ export default function App() {
           playerA: directResult.pair1[0],
           playerB: directResult.pair1[1],
           isAlternateSwap: directResult.isAlternateSwap,
-          swapNote: directResult.swapNote,
-          swappedFrom: `${t1.playerA} & ${t1.playerB} ↔ ${t2.playerA} & ${t2.playerB}`
+          swapNote: directResult.swapNote
         });
         swapped.push({
           id: `${idPrefix}-${rank2}`,
@@ -318,8 +698,7 @@ export default function App() {
           playerA: directResult.pair2[0],
           playerB: directResult.pair2[1],
           isAlternateSwap: directResult.isAlternateSwap,
-          swapNote: directResult.swapNote,
-          swappedFrom: `${t1.playerA} & ${t1.playerB} ↔ ${t2.playerA} & ${t2.playerB}`
+          swapNote: directResult.swapNote
         });
         i += 2;
       } else if (t1) {
@@ -340,6 +719,52 @@ export default function App() {
     return swapped;
   };
 
+  // --- HANDLERS: Setup Configuration ---
+  const handlePlayerCountChange = (newCount) => {
+    if (newCount < 4 || newCount > 32 || newCount % 2 !== 0) return;
+    setTotalPlayers(newCount);
+
+    setPlayerInputs(prev => {
+      if (newCount > prev.length) {
+        return [...prev, ...Array(newCount - prev.length).fill('')];
+      }
+      return prev.slice(0, newCount);
+    });
+
+    const nextNumTeams = newCount / 2;
+    const nextMaxQualifying = getMaxQualifyingGamesPerTeam(nextNumTeams);
+    if (matchesPerTeam > nextMaxQualifying) {
+      setMatchesPerTeam(nextMaxQualifying);
+    }
+
+    const allowedSizes = getValidPlayoffSizes(nextNumTeams);
+    const defaultSize = getDefaultPlayoffSize(nextNumTeams);
+    const chosenSize = allowedSizes.includes(playoffSize) ? playoffSize : defaultSize;
+    const finalSize = nextNumTeams === 7 ? 7 : chosenSize;
+    setPlayoffSize(finalSize);
+    if (finalSize === 8) {
+      setPlayoffRoundsCount(1);
+    }
+    setErrorMsg('');
+  };
+
+  const handlePlayerChange = (index, value) => {
+    const updated = [...playerInputs];
+    updated[index] = value;
+    setPlayerInputs(updated);
+    if (errorMsg) setErrorMsg('');
+  };
+
+  const handleAutoFill = () => {
+    setPlayerInputs(Array(totalPlayers).fill('').map((_, i) => SAMPLE_NAMES[i % SAMPLE_NAMES.length]));
+    setErrorMsg('');
+  };
+
+  const handleClearInputs = () => {
+    setPlayerInputs(Array(totalPlayers).fill(''));
+    setErrorMsg('');
+  };
+
   // --- START QUALIFYING ---
   const startTournament = () => {
     const cleaned = playerInputs.map((p, idx) => p.trim() || `Player ${String(idx + 1).padStart(2, '0')}`);
@@ -350,14 +775,14 @@ export default function App() {
     }
 
     const numTeams = totalPlayers / 2;
-    if (numTeams < 8) {
-      setErrorMsg('At least 16 players (8 teams) are required for an 8-team playoff bracket.');
+    if (numTeams < 2) {
+      setErrorMsg('At least 4 players (2 teams) are required to start.');
       return;
     }
 
-    const maxMatches = numTeams - 1;
-    if (matchesPerTeam < 1 || matchesPerTeam > maxMatches) {
-      setErrorMsg(`Matches per team must be between 1 and ${maxMatches} for ${numTeams} teams.`);
+    const maxAllowedGames = getMaxQualifyingGamesPerTeam(numTeams);
+    if (matchesPerTeam < 1 || matchesPerTeam > maxAllowedGames) {
+      setErrorMsg(`Qualifying games per team must be between 1 and ${maxAllowedGames} for ${numTeams} teams.`);
       return;
     }
 
@@ -373,75 +798,18 @@ export default function App() {
       });
     }
 
-    const generatedRounds = [];
-    const oppositionHistory = {};
-    createdTeams.forEach(t => { oppositionHistory[t.id] = new Set(); });
+    const generatedRounds = buildQualifyingSchedule(createdTeams, matchesPerTeam);
 
-    let scheduleFailed = false;
-
-    for (let r = 1; r <= matchesPerTeam; r++) {
-      const matches = [];
-      let roundValid = false;
-      let attempts = 0;
-
-      while (!roundValid && attempts < 120) {
-        attempts++;
-        const availableTeams = shuffleArray([...createdTeams]);
-        const currentRoundPairs = [];
-        const matchedInThisRound = new Set();
-        let failed = false;
-
-        while (availableTeams.length > 0) {
-          const t1 = availableTeams.pop();
-          if (matchedInThisRound.has(t1.id)) continue;
-
-          const eligibleOpponents = availableTeams.filter(
-            t2 => !matchedInThisRound.has(t2.id) && !oppositionHistory[t1.id].has(t2.id)
-          );
-
-          if (eligibleOpponents.length === 0) {
-            failed = true;
-            break;
-          }
-
-          const t2 = eligibleOpponents[Math.floor(Math.random() * eligibleOpponents.length)];
-          matchedInThisRound.add(t1.id);
-          matchedInThisRound.add(t2.id);
-          currentRoundPairs.push({ t1, t2 });
-        }
-
-        if (!failed && currentRoundPairs.length === numTeams / 2) {
-          roundValid = true;
-          currentRoundPairs.forEach((pair, idx) => {
-            oppositionHistory[pair.t1.id].add(pair.t2.id);
-            oppositionHistory[pair.t2.id].add(pair.t1.id);
-            matches.push({
-              id: `R${r}-M${idx + 1}`,
-              round: r,
-              team1Id: pair.t1.id,
-              team2Id: pair.t2.id,
-              score1: '',
-              score2: ''
-            });
-          });
-        }
-      }
-
-      if (!roundValid) {
-        scheduleFailed = true;
-        break;
-      }
-      generatedRounds.push(matches);
-    }
-
-    if (scheduleFailed) {
-      setErrorMsg('Could not generate a non-repeating schedule. Try re-randomizing.');
+    if (!generatedRounds) {
+      setErrorMsg('Could not generate a qualifying schedule. Please try again.');
       return;
     }
 
     setTeams(createdTeams);
     setRounds(generatedRounds);
     setActiveRoundTab(1);
+    setPlayoffRoundTeams([]);
+    setPlayoffRoundMatches([]);
     setPlayoffTeams([]);
     setPlayoffMatches([]);
     setSemiMatches([]);
@@ -464,8 +832,8 @@ export default function App() {
       stats[t.id] = { ...t, played: 0, wins: 0, losses: 0, pf: 0, pa: 0, diff: 0 };
     });
 
-    rounds.forEach(roundMatches => {
-      roundMatches.forEach(m => {
+    rounds.forEach(roundObj => {
+      (roundObj.matches || []).forEach(m => {
         const s1 = parseInt(m.score1, 10);
         const s2 = parseInt(m.score2, 10);
         if (m.score1 !== '' && m.score2 !== '' && !isNaN(s1) && !isNaN(s2) && s1 !== s2) {
@@ -500,13 +868,13 @@ export default function App() {
   }, [teams, rounds]);
 
   const totalQualifyingMatchesCount = useMemo(
-    () => rounds.reduce((acc, r) => acc + r.length, 0),
+    () => rounds.reduce((acc, r) => acc + (r.matches ? r.matches.length : 0), 0),
     [rounds]
   );
 
   const completedQualifyingMatches = useMemo(() => {
     let count = 0;
-    rounds.forEach(r => r.forEach(m => {
+    rounds.forEach(r => (r.matches || []).forEach(m => {
       const s1 = parseInt(m.score1, 10);
       const s2 = parseInt(m.score2, 10);
       if (m.score1 !== '' && m.score2 !== '' && !isNaN(s1) && !isNaN(s2) && s1 !== s2) {
@@ -519,8 +887,11 @@ export default function App() {
   const handleQualifyingScoreChange = (roundIdx, matchIdx, field, val) => {
     if (val !== '' && !/^\d+$/.test(val)) return;
     setRounds(prev => {
-      const copy = prev.map(r => r.map(m => ({ ...m })));
-      copy[roundIdx][matchIdx][field] = val;
+      const copy = prev.map(r => ({
+        ...r,
+        matches: (r.matches || []).map(m => ({ ...m }))
+      }));
+      copy[roundIdx].matches[matchIdx][field] = val;
       return copy;
     });
     setErrorMsg('');
@@ -528,8 +899,11 @@ export default function App() {
 
   const simulateSingleRound = (roundIdx) => {
     setRounds(prev => {
-      const copy = prev.map(r => r.map(m => ({ ...m })));
-      copy[roundIdx] = copy[roundIdx].map(m => {
+      const copy = prev.map(r => ({
+        ...r,
+        matches: (r.matches || []).map(m => ({ ...m }))
+      }));
+      copy[roundIdx].matches = copy[roundIdx].matches.map(m => {
         const [s1, s2] = generateRandomScores(10, 21);
         return { ...m, score1: s1, score2: s2 };
       });
@@ -540,8 +914,9 @@ export default function App() {
 
   const simulateAllQualifying = () => {
     setRounds(prev =>
-      prev.map(roundMatches =>
-        roundMatches.map(m => {
+      prev.map(roundObj => ({
+        ...roundObj,
+        matches: (roundObj.matches || []).map(m => {
           const s1 = parseInt(m.score1, 10);
           const s2 = parseInt(m.score2, 10);
           if (m.score1 !== '' && m.score2 !== '' && !isNaN(s1) && !isNaN(s2) && s1 !== s2) {
@@ -550,67 +925,321 @@ export default function App() {
           const [ns1, ns2] = generateRandomScores(10, 21);
           return { ...m, score1: ns1, score2: ns2 };
         })
-      )
+      }))
     );
     setErrorMsg('');
   };
 
-  // --- STAGE 2: 8-TEAM PLAYOFF BRACKET ---
+  // --- RANDOMIZED PLAYOFF ROUNDS (< 8 TEAMS, INCLUDING 14 PLAYERS / 7 TEAMS) ---
+  const buildRandomizedPlayoffRounds = (advancingTeams, numRounds, gamesPerPair) => {
+    const generated = [];
+    const oppHistory = {};
+    advancingTeams.forEach(t => { oppHistory[t.id] = new Set(); });
+
+    for (let r = 1; r <= numRounds; r++) {
+      const roundObj = buildSingleRoundPairings(advancingTeams, r, 'PR', oppHistory, gamesPerPair);
+      if (!roundObj) return null;
+      generated.push(roundObj);
+    }
+    return generated;
+  };
+
+  // --- STAGE 2: PLAYOFFS ---
   const proceedToPlayoffs = () => {
     if (completedQualifyingMatches < totalQualifyingMatchesCount) {
       setErrorMsg(`Complete all ${totalQualifyingMatchesCount} qualifying matches first (${completedQualifyingMatches}/${totalQualifyingMatchesCount}).`);
       return;
     }
 
-    const top8 = ladderStandings.slice(0, 8);
-    // Track all Qualifying partnerships so adjacent swaps avoid repeating any qualifying duo
-    const qualifyingHistory = buildPastPartnershipsSet({ includeQualifying: true });
+    const effectivePlayoffSize = Math.min(playoffSize, ladderStandings.length);
+    const advancing = ladderStandings.slice(0, effectivePlayoffSize).map((t, idx) => ({
+      ...t,
+      qualRank: idx + 1
+    }));
 
-    // Swap partner of adjacent rank: 1<->2, 3<->4, 5<->6, 7<->8 (checking alternate combinations if needed)
-    const swapped8 = swapAdjacentRankPartners(top8, 'PO', qualifyingHistory);
-
-    // Bracket pairings (0-indexed in swapped8: 0=Rank1, 1=Rank2, 2=Rank3, 3=Rank4, 4=Rank5, 5=Rank6, 6=Rank7, 7=Rank8)
-    const initialPlayoffMatches = [
-      { id: 'PM-1', label: 'Match 1: Rank 1 vs Rank 8', team1Id: swapped8[0].id, team2Id: swapped8[7].id, score1: '', score2: '' },
-      { id: 'PM-2', label: 'Match 2: Rank 4 vs Rank 5', team1Id: swapped8[3].id, team2Id: swapped8[4].id, score1: '', score2: '' },
-      { id: 'PM-3', label: 'Match 3: Rank 2 vs Rank 7', team1Id: swapped8[1].id, team2Id: swapped8[6].id, score1: '', score2: '' },
-      { id: 'PM-4', label: 'Match 4: Rank 3 vs Rank 6', team1Id: swapped8[2].id, team2Id: swapped8[5].id, score1: '', score2: '' }
-    ];
-
-    setPlayoffTeams(swapped8);
-    setPlayoffMatches(initialPlayoffMatches);
     setSemiMatches([]);
     setChampionshipTeams(null);
     setChampionshipMatches([]);
+
+    if (effectivePlayoffSize < 8) {
+      const roundsBuilt = buildRandomizedPlayoffRounds(advancing, playoffRoundsCount, playoffBestOf);
+      if (!roundsBuilt) {
+        setErrorMsg('Could not generate randomized playoff rounds. Please try again.');
+        return;
+      }
+      setPlayoffRoundTeams(advancing);
+      setPlayoffRoundMatches(roundsBuilt);
+      setActivePlayoffRoundTab(1);
+      setPlayoffTeams([]);
+      setPlayoffMatches([]);
+    } else {
+      const qualifyingHistory = buildPastPartnershipsSet({ includeQualifying: true });
+      const swapped8 = swapAdjacentRankPartners(advancing.slice(0, 8), 'PO', qualifyingHistory);
+
+      const initialPlayoffMatches = [
+        { id: 'PM-1', label: 'Match 1: Rank 1 vs Rank 8', team1Id: swapped8[0].id, team2Id: swapped8[7].id, games: createSeriesGames('PM-1', playoffBestOf), score1: '', score2: '' },
+        { id: 'PM-2', label: 'Match 2: Rank 4 vs Rank 5', team1Id: swapped8[3].id, team2Id: swapped8[4].id, games: createSeriesGames('PM-2', playoffBestOf), score1: '', score2: '' },
+        { id: 'PM-3', label: 'Match 3: Rank 2 vs Rank 7', team1Id: swapped8[1].id, team2Id: swapped8[6].id, games: createSeriesGames('PM-3', playoffBestOf), score1: '', score2: '' },
+        { id: 'PM-4', label: 'Match 4: Rank 3 vs Rank 6', team1Id: swapped8[2].id, team2Id: swapped8[5].id, games: createSeriesGames('PM-4', playoffBestOf), score1: '', score2: '' }
+      ];
+
+      setPlayoffTeams(swapped8);
+      setPlayoffMatches(initialPlayoffMatches);
+      setPlayoffRoundTeams([]);
+      setPlayoffRoundMatches([]);
+    }
+
     setErrorMsg('');
     setStage('playoffs');
   };
 
+  const randomizeSinglePlayoffRound = (roundIdx) => {
+    if (playoffRoundTeams.length === 0) return;
+    const oppHistory = {};
+    playoffRoundTeams.forEach(t => { oppHistory[t.id] = new Set(); });
+
+    playoffRoundMatches.forEach((rObj, idx) => {
+      if (idx !== roundIdx) {
+        (rObj.matches || []).forEach(m => {
+          oppHistory[m.team1Id]?.add(m.team2Id);
+          oppHistory[m.team2Id]?.add(m.team1Id);
+        });
+      }
+    });
+
+    const rebuilt = buildSingleRoundPairings(
+      playoffRoundTeams,
+      roundIdx + 1,
+      'PR',
+      oppHistory,
+      playoffBestOf
+    );
+    if (!rebuilt) return;
+
+    setPlayoffRoundMatches(prev => prev.map((item, idx) => (idx === roundIdx ? rebuilt : item)));
+    setSemiMatches([]);
+    setChampionshipTeams(null);
+    setChampionshipMatches([]);
+    setErrorMsg('');
+  };
+
+  const randomizeAllPlayoffRounds = () => {
+    if (playoffRoundTeams.length === 0) return;
+    const rebuiltAll = buildRandomizedPlayoffRounds(
+      playoffRoundTeams,
+      playoffRoundMatches.length || playoffRoundsCount,
+      playoffBestOf
+    );
+    if (!rebuiltAll) return;
+    setPlayoffRoundMatches(rebuiltAll);
+    setSemiMatches([]);
+    setChampionshipTeams(null);
+    setChampionshipMatches([]);
+    setErrorMsg('');
+  };
+
+  const handlePlayoffRoundGameScore = (roundIdx, matchIdx, gameIdx, field, val) => {
+    if (val !== '' && !/^\d+$/.test(val)) return;
+    setPlayoffRoundMatches(prev => {
+      const copy = prev.map(r => ({
+        ...r,
+        matches: (r.matches || []).map(m => ({
+          ...m,
+          games: (m.games || []).map(g => ({ ...g }))
+        }))
+      }));
+      const targetMatch = copy[roundIdx].matches[matchIdx];
+      targetMatch.games[gameIdx][field] = val;
+      if (gameIdx === 0) {
+        targetMatch[field] = val;
+      }
+      return copy;
+    });
+    setSemiMatches([]);
+    setChampionshipTeams(null);
+    setChampionshipMatches([]);
+    setErrorMsg('');
+  };
+
+  const simulateSinglePlayoffRound = (roundIdx) => {
+    setPlayoffRoundMatches(prev => {
+      const copy = prev.map(r => ({
+        ...r,
+        matches: (r.matches || []).map(m => ({
+          ...m,
+          games: (m.games || []).map(g => ({ ...g }))
+        }))
+      }));
+
+      copy[roundIdx].matches = copy[roundIdx].matches.map(m => {
+        const bestOf = m.games?.length || playoffBestOf;
+        const winsNeeded = Math.ceil(bestOf / 2);
+        let w1 = 0;
+        let w2 = 0;
+        const nextGames = (m.games || createSeriesGames(m.id, bestOf)).map(g => {
+          if (w1 >= winsNeeded || w2 >= winsNeeded) {
+            return { ...g, score1: '', score2: '' };
+          }
+          const [s1, s2] = generateRandomScores(11, 21);
+          if (parseInt(s1, 10) > parseInt(s2, 10)) w1 += 1;
+          else w2 += 1;
+          return { ...g, score1: s1, score2: s2 };
+        });
+        return {
+          ...m,
+          games: nextGames,
+          score1: nextGames[0]?.score1 ?? '',
+          score2: nextGames[0]?.score2 ?? ''
+        };
+      });
+
+      return copy;
+    });
+    setSemiMatches([]);
+    setChampionshipTeams(null);
+    setChampionshipMatches([]);
+    setErrorMsg('');
+  };
+
+  const simulateAllPlayoffRounds = () => {
+    setPlayoffRoundMatches(prev =>
+      prev.map(rObj => ({
+        ...rObj,
+        matches: (rObj.matches || []).map(m => {
+          const bestOf = m.games?.length || playoffBestOf;
+          const winsNeeded = Math.ceil(bestOf / 2);
+          let w1 = 0;
+          let w2 = 0;
+          const nextGames = (m.games || createSeriesGames(m.id, bestOf)).map(g => {
+            if (w1 >= winsNeeded || w2 >= winsNeeded) {
+              return { ...g, score1: '', score2: '' };
+            }
+            const [s1, s2] = generateRandomScores(11, 21);
+            if (parseInt(s1, 10) > parseInt(s2, 10)) w1 += 1;
+            else w2 += 1;
+            return { ...g, score1: s1, score2: s2 };
+          });
+          return {
+            ...m,
+            games: nextGames,
+            score1: nextGames[0]?.score1 ?? '',
+            score2: nextGames[0]?.score2 ?? ''
+          };
+        })
+      }))
+    );
+    setSemiMatches([]);
+    setChampionshipTeams(null);
+    setChampionshipMatches([]);
+    setErrorMsg('');
+  };
+
+  const playoffRoundTeamMap = useMemo(() => {
+    const map = {};
+    playoffRoundTeams.forEach(t => { map[t.id] = t; });
+    return map;
+  }, [playoffRoundTeams]);
+
+  const playoffRoundStandings = useMemo(() => {
+    if (playoffRoundTeams.length === 0) return [];
+    const stats = {};
+    playoffRoundTeams.forEach(t => {
+      stats[t.id] = {
+        ...t,
+        played: 0,
+        seriesWins: 0,
+        seriesLosses: 0,
+        gameWins: 0,
+        pf: 0,
+        pa: 0,
+        diff: 0
+      };
+    });
+
+    playoffRoundMatches.forEach(rObj => {
+      (rObj.matches || []).forEach(m => {
+        const evalRes = evaluateSeries(m.games);
+        const st1 = stats[m.team1Id];
+        const st2 = stats[m.team2Id];
+        if (!st1 || !st2) return;
+
+        st1.pf += evalRes.t1Points;
+        st1.pa += evalRes.t2Points;
+        st2.pf += evalRes.t2Points;
+        st2.pa += evalRes.t1Points;
+        st1.gameWins += evalRes.t1Wins;
+        st2.gameWins += evalRes.t2Wins;
+
+        if (evalRes.winnerSide === 'team1') {
+          st1.played += 1;
+          st2.played += 1;
+          st1.seriesWins += 1;
+          st2.seriesLosses += 1;
+        } else if (evalRes.winnerSide === 'team2') {
+          st1.played += 1;
+          st2.played += 1;
+          st2.seriesWins += 1;
+          st1.seriesLosses += 1;
+        }
+      });
+    });
+
+    return Object.values(stats)
+      .map(s => ({ ...s, diff: s.pf - s.pa }))
+      .sort((a, b) => {
+        if (b.seriesWins !== a.seriesWins) return b.seriesWins - a.seriesWins;
+        if (b.diff !== a.diff) return b.diff - a.diff;
+        if (b.gameWins !== a.gameWins) return b.gameWins - a.gameWins;
+        return a.qualRank - b.qualRank;
+      });
+  }, [playoffRoundTeams, playoffRoundMatches]);
+
+  // 8-team bracket helpers
   const playoffTeamMap = useMemo(() => {
     const map = {};
     playoffTeams.forEach(t => { map[t.id] = t; });
     return map;
   }, [playoffTeams]);
 
-  const handlePlayoffScoreChange = (idx, field, val) => {
+  const handlePlayoffGameScoreChange = (matchIdx, gameIdx, field, val) => {
     if (val !== '' && !/^\d+$/.test(val)) return;
     setPlayoffMatches(prev => {
-      const copy = prev.map(m => ({ ...m }));
-      copy[idx][field] = val;
+      const copy = prev.map(m => ({
+        ...m,
+        games: (m.games || []).map(g => ({ ...g }))
+      }));
+      copy[matchIdx].games[gameIdx][field] = val;
+      if (gameIdx === 0) copy[matchIdx][field] = val;
       return copy;
     });
-    // Reset downstream semis/finals if playoff scores change
     setSemiMatches([]);
     setChampionshipTeams(null);
     setChampionshipMatches([]);
     setErrorMsg('');
   };
 
-  const simulatePlayoffMatches = () => {
+  const simulateAllPlayoffSeries = () => {
     setPlayoffMatches(prev =>
       prev.map(m => {
-        const [s1, s2] = generateRandomScores(11, 21);
-        return { ...m, score1: s1, score2: s2 };
+        const bestOf = m.games?.length || playoffBestOf;
+        const winsNeeded = Math.ceil(bestOf / 2);
+        let w1 = 0;
+        let w2 = 0;
+        const nextGames = (m.games || createSeriesGames(m.id, bestOf)).map(g => {
+          if (w1 >= winsNeeded || w2 >= winsNeeded) {
+            return { ...g, score1: '', score2: '' };
+          }
+          const [s1, s2] = generateRandomScores(11, 21);
+          if (parseInt(s1, 10) > parseInt(s2, 10)) w1 += 1;
+          else w2 += 1;
+          return { ...g, score1: s1, score2: s2 };
+        });
+        return {
+          ...m,
+          games: nextGames,
+          score1: nextGames[0]?.score1 ?? '',
+          score2: nextGames[0]?.score2 ?? ''
+        };
       })
     );
     setSemiMatches([]);
@@ -619,36 +1248,33 @@ export default function App() {
     setErrorMsg('');
   };
 
-  // Rank the 4 playoff winners based on point differential
   const rankedPlayoffWinners = useMemo(() => {
     if (playoffMatches.length < 4 || playoffTeams.length < 8) return [];
     const winners = [];
 
     for (const m of playoffMatches) {
-      const s1 = parseInt(m.score1, 10);
-      const s2 = parseInt(m.score2, 10);
-      if (m.score1 === '' || m.score2 === '' || isNaN(s1) || isNaN(s2) || s1 === s2) {
-        return [];
-      }
+      const evalRes = evaluateSeries(m.games);
+      if (!evalRes.winnerSide) return [];
+
       const t1 = playoffTeamMap[m.team1Id];
       const t2 = playoffTeamMap[m.team2Id];
       if (!t1 || !t2) return [];
 
-      if (s1 > s2) {
+      if (evalRes.winnerSide === 'team1') {
         winners.push({
           ...t1,
           matchId: m.id,
-          pf: s1,
-          pa: s2,
-          pointDiff: s1 - s2
+          pf: evalRes.t1Points,
+          pa: evalRes.t2Points,
+          pointDiff: evalRes.t1Points - evalRes.t2Points
         });
       } else {
         winners.push({
           ...t2,
           matchId: m.id,
-          pf: s2,
-          pa: s1,
-          pointDiff: s2 - s1
+          pf: evalRes.t2Points,
+          pa: evalRes.t1Points,
+          pointDiff: evalRes.t2Points - evalRes.t1Points
         });
       }
     }
@@ -666,29 +1292,46 @@ export default function App() {
       }));
   }, [playoffMatches, playoffTeams, playoffTeamMap]);
 
-  // --- GENERATE SEMIFINALS FROM RANKED PLAYOFF WINNERS ---
+  const canBuildSemisFromRounds = useMemo(() => {
+    return playoffRoundTeams.length >= 4 && playoffRoundStandings.length >= 4;
+  }, [playoffRoundTeams.length, playoffRoundStandings.length]);
+
+  const canGoStraightToChampionshipFromRounds = useMemo(() => {
+    return playoffRoundTeams.length > 0 && playoffRoundTeams.length < 4 && playoffRoundStandings.length >= 2;
+  }, [playoffRoundTeams.length, playoffRoundStandings.length]);
+
+  // --- GENERATE SEMIFINALS (FROM TOP 4 OF PLAYOFF ROUNDS OR 8-TEAM BRACKET) ---
   const generateSemifinals = () => {
-    if (rankedPlayoffWinners.length < 4) {
-      setErrorMsg('Please complete all 4 playoff matches with non-tied scores first.');
-      return;
+    let top4ForSemis = [];
+
+    if (playoffRoundTeams.length > 0) {
+      if (playoffRoundTeams.length < 4) {
+        setErrorMsg('At least 4 playoff teams are needed to build Semifinals.');
+        return;
+      }
+      top4ForSemis = playoffRoundStandings.slice(0, 4);
+    } else {
+      if (rankedPlayoffWinners.length < 4) {
+        setErrorMsg('Please complete all 4 playoff series first.');
+        return;
+      }
+      top4ForSemis = rankedPlayoffWinners;
     }
 
-    // Track all Qualifying AND 8-Team Playoff partnerships before swapping semifinalists
     const historyUpToPlayoffs = buildPastPartnershipsSet({
       includeQualifying: true,
       includePlayoffs: true
     });
 
-    // Swap partner of adjacent rank among the 4 ranked winners: Rank 1 <-> Rank 2, Rank 3 <-> Rank 4
-    // Automatically checks alternative cross-swaps or 4-team block swaps if players were already partners
-    const swappedSemis = swapAdjacentRankPartners(rankedPlayoffWinners, 'SF', historyUpToPlayoffs);
+    const swappedSemis = swapAdjacentRankPartners(top4ForSemis, 'SF', historyUpToPlayoffs);
 
     const builtSemis = [
       {
         id: 'SM-1',
-        label: 'Semifinal Match 1: Top Rank (#1) vs Bottom Rank (#4)',
+        label: 'Semifinal Match 1: Rank #1 vs Rank #4',
         team1: swappedSemis[0],
         team2: swappedSemis[3],
+        games: createSeriesGames('SM-1', playoffBestOf),
         score1: '',
         score2: ''
       },
@@ -697,6 +1340,7 @@ export default function App() {
         label: 'Semifinal Match 2: Rank #2 vs Rank #3',
         team1: swappedSemis[1],
         team2: swappedSemis[2],
+        games: createSeriesGames('SM-2', playoffBestOf),
         score1: '',
         score2: ''
       }
@@ -708,11 +1352,15 @@ export default function App() {
     setErrorMsg('');
   };
 
-  const handleSemiScoreChange = (idx, field, val) => {
+  const handleSemiGameScoreChange = (semiIdx, gameIdx, field, val) => {
     if (val !== '' && !/^\d+$/.test(val)) return;
     setSemiMatches(prev => {
-      const copy = prev.map(m => ({ ...m }));
-      copy[idx][field] = val;
+      const copy = prev.map(m => ({
+        ...m,
+        games: (m.games || []).map(g => ({ ...g }))
+      }));
+      copy[semiIdx].games[gameIdx][field] = val;
+      if (gameIdx === 0) copy[semiIdx][field] = val;
       return copy;
     });
     setChampionshipTeams(null);
@@ -720,11 +1368,28 @@ export default function App() {
     setErrorMsg('');
   };
 
-  const simulateSemifinals = () => {
+  const simulateAllSemifinals = () => {
     setSemiMatches(prev =>
       prev.map(m => {
-        const [s1, s2] = generateRandomScores(11, 21);
-        return { ...m, score1: s1, score2: s2 };
+        const bestOf = m.games?.length || playoffBestOf;
+        const winsNeeded = Math.ceil(bestOf / 2);
+        let w1 = 0;
+        let w2 = 0;
+        const nextGames = (m.games || createSeriesGames(m.id, bestOf)).map(g => {
+          if (w1 >= winsNeeded || w2 >= winsNeeded) {
+            return { ...g, score1: '', score2: '' };
+          }
+          const [s1, s2] = generateRandomScores(11, 21);
+          if (parseInt(s1, 10) > parseInt(s2, 10)) w1 += 1;
+          else w2 += 1;
+          return { ...g, score1: s1, score2: s2 };
+        });
+        return {
+          ...m,
+          games: nextGames,
+          score1: nextGames[0]?.score1 ?? '',
+          score2: nextGames[0]?.score2 ?? ''
+        };
       })
     );
     setChampionshipTeams(null);
@@ -736,27 +1401,23 @@ export default function App() {
     if (semiMatches.length < 2) return [];
     const winners = [];
     for (const m of semiMatches) {
-      const s1 = parseInt(m.score1, 10);
-      const s2 = parseInt(m.score2, 10);
-      if (m.score1 === '' || m.score2 === '' || isNaN(s1) || isNaN(s2) || s1 === s2) {
-        return [];
-      }
-      winners.push(s1 > s2 ? m.team1 : m.team2);
+      const evalRes = evaluateSeries(m.games);
+      if (!evalRes.winnerSide) return [];
+      winners.push(evalRes.winnerSide === 'team1' ? m.team1 : m.team2);
     }
     return winners;
   }, [semiMatches]);
 
-  // --- PROCEED TO CHAMPIONSHIP (SWAP SEMIFINAL WINNERS + BEST OF N) ---
-  const proceedToChampionship = () => {
+  // --- PROCEED TO CHAMPIONSHIP ---
+  const proceedToChampionshipFromSemis = () => {
     if (semifinalWinners.length < 2) {
-      setErrorMsg('Complete both semifinal matches with non-tied scores to advance to the Championship.');
+      setErrorMsg('Complete both semifinal series to advance to the Championship.');
       return;
     }
 
     const w1 = semifinalWinners[0];
     const w2 = semifinalWinners[1];
 
-    // Check full partnership history across Qualifying, Playoffs, and Semifinals
     const fullTournamentHistory = buildPastPartnershipsSet({
       includeQualifying: true,
       includePlayoffs: true,
@@ -765,35 +1426,59 @@ export default function App() {
 
     const resolvedFinalPair = resolveAdjacentPair(w1, w2, fullTournamentHistory);
 
-    const finalTeam1 = {
-      id: 'CH-1',
-      name: 'Championship Team 1',
-      playerA: resolvedFinalPair.pair1[0],
-      playerB: resolvedFinalPair.pair1[1],
-      isAlternateSwap: resolvedFinalPair.isAlternateSwap,
-      swapNote: resolvedFinalPair.swapNote
-    };
-    const finalTeam2 = {
-      id: 'CH-2',
-      name: 'Championship Team 2',
-      playerA: resolvedFinalPair.pair2[0],
-      playerB: resolvedFinalPair.pair2[1],
-      isAlternateSwap: resolvedFinalPair.isAlternateSwap,
-      swapNote: resolvedFinalPair.swapNote
-    };
+    setChampionshipTeams({
+      team1: {
+        id: 'CH-1',
+        name: 'Championship Team 1',
+        playerA: resolvedFinalPair.pair1[0],
+        playerB: resolvedFinalPair.pair1[1],
+        isAlternateSwap: resolvedFinalPair.isAlternateSwap,
+        swapNote: resolvedFinalPair.swapNote
+      },
+      team2: {
+        id: 'CH-2',
+        name: 'Championship Team 2',
+        playerA: resolvedFinalPair.pair2[0],
+        playerB: resolvedFinalPair.pair2[1],
+        isAlternateSwap: resolvedFinalPair.isAlternateSwap,
+        swapNote: resolvedFinalPair.swapNote
+      }
+    });
+    setChampionshipMatches(createSeriesGames('CG', bestOfCount));
+    setErrorMsg('');
+    setStage('championship');
+  };
 
-    const games = [];
-    for (let g = 1; g <= bestOfCount; g++) {
-      games.push({
-        id: `CG-${g}`,
-        gameNumber: g,
-        score1: '',
-        score2: ''
-      });
-    }
+  const proceedToChampionshipFromTop2Rounds = () => {
+    if (playoffRoundStandings.length < 2) return;
+    const w1 = playoffRoundStandings[0];
+    const w2 = playoffRoundStandings[1];
 
-    setChampionshipTeams({ team1: finalTeam1, team2: finalTeam2 });
-    setChampionshipMatches(games);
+    const history = buildPastPartnershipsSet({
+      includeQualifying: true,
+      includePlayoffs: true
+    });
+    const resolvedFinalPair = resolveAdjacentPair(w1, w2, history);
+
+    setChampionshipTeams({
+      team1: {
+        id: 'CH-1',
+        name: 'Championship Team 1',
+        playerA: resolvedFinalPair.pair1[0],
+        playerB: resolvedFinalPair.pair1[1],
+        isAlternateSwap: resolvedFinalPair.isAlternateSwap,
+        swapNote: resolvedFinalPair.swapNote
+      },
+      team2: {
+        id: 'CH-2',
+        name: 'Championship Team 2',
+        playerA: resolvedFinalPair.pair2[0],
+        playerB: resolvedFinalPair.pair2[1],
+        isAlternateSwap: resolvedFinalPair.isAlternateSwap,
+        swapNote: resolvedFinalPair.swapNote
+      }
+    });
+    setChampionshipMatches(createSeriesGames('CG', bestOfCount));
     setErrorMsg('');
     setStage('championship');
   };
@@ -831,33 +1516,29 @@ export default function App() {
 
   const championshipSummary = useMemo(() => {
     if (!championshipTeams || championshipMatches.length === 0) return null;
-    const winsNeeded = Math.ceil(bestOfCount / 2);
-    let t1Wins = 0;
-    let t2Wins = 0;
-
-    championshipMatches.forEach(m => {
-      const s1 = parseInt(m.score1, 10);
-      const s2 = parseInt(m.score2, 10);
-      if (m.score1 !== '' && m.score2 !== '' && !isNaN(s1) && !isNaN(s2) && s1 !== s2) {
-        if (s1 > s2) t1Wins++;
-        else t2Wins++;
-      }
-    });
+    const evalRes = evaluateSeries(championshipMatches);
 
     let champion = null;
-    if (t1Wins >= winsNeeded) {
-      champion = { ...championshipTeams.team1, seriesRecord: `${t1Wins} - ${t2Wins}` };
-    } else if (t2Wins >= winsNeeded) {
-      champion = { ...championshipTeams.team2, seriesRecord: `${t2Wins} - ${t1Wins}` };
+    if (evalRes.winnerSide === 'team1') {
+      champion = { ...championshipTeams.team1, seriesRecord: `${evalRes.t1Wins} - ${evalRes.t2Wins}` };
+    } else if (evalRes.winnerSide === 'team2') {
+      champion = { ...championshipTeams.team2, seriesRecord: `${evalRes.t2Wins} - ${evalRes.t1Wins}` };
     }
 
-    return { t1Wins, t2Wins, winsNeeded, champion };
-  }, [championshipTeams, championshipMatches, bestOfCount]);
+    return {
+      t1Wins: evalRes.t1Wins,
+      t2Wins: evalRes.t2Wins,
+      winsNeeded: evalRes.winsNeeded,
+      champion
+    };
+  }, [championshipTeams, championshipMatches]);
 
   const resetTournament = () => {
     setStage('setup');
     setTeams([]);
     setRounds([]);
+    setPlayoffRoundTeams([]);
+    setPlayoffRoundMatches([]);
     setPlayoffTeams([]);
     setPlayoffMatches([]);
     setSemiMatches([]);
@@ -892,6 +1573,9 @@ export default function App() {
   };
 
   const numTeams = totalPlayers / 2;
+  const maxQualifyingGames = getMaxQualifyingGamesPerTeam(numTeams);
+  const uniqueOpponentCap = Math.max(1, numTeams - 1);
+  const validPlayoffSizes = getValidPlayoffSizes(numTeams);
 
   return (
     <div className="min-h-screen bg-slate-50/60 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans antialiased">
@@ -924,7 +1608,7 @@ export default function App() {
             {[
               { id: 'setup', label: '0. Setup', icon: UserPlus, enabled: true },
               { id: 'qualifying', label: '1. Qualifying', icon: ListOrdered, enabled: teams.length > 0 },
-              { id: 'playoffs', label: '2. 8-Team Playoffs & Semis', icon: Swords, enabled: playoffTeams.length === 8 },
+              { id: 'playoffs', label: '2. Playoffs & Semis', icon: Swords, enabled: playoffRoundTeams.length > 0 || playoffTeams.length === 8 },
               { id: 'championship', label: `3. Championship (Best of ${bestOfCount})`, icon: Trophy, enabled: Boolean(championshipTeams) }
             ].map((tab, idx) => {
               const Icon = tab.icon;
@@ -966,15 +1650,16 @@ export default function App() {
         {/* ===================================================================== */}
         {stage === 'setup' && (
           <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-6 sm:p-8 shadow-xs space-y-6">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pb-6 border-b border-slate-100 dark:border-slate-800">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 pb-6 border-b border-slate-100 dark:border-slate-800">
+              {/* Total Players */}
               <div>
                 <label className="block text-sm font-bold mb-2">
-                  Total Players (Even, 16 - 32)
+                  Total Players (Even, 4 - 32)
                 </label>
                 <div className="flex items-center gap-3">
                   <button
-                    onClick={() => handlePlayerCountChange(Math.max(16, totalPlayers - 2))}
-                    disabled={totalPlayers <= 16}
+                    onClick={() => handlePlayerCountChange(Math.max(4, totalPlayers - 2))}
+                    disabled={totalPlayers <= 4}
                     className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 flex items-center justify-center font-bold disabled:opacity-40 cursor-pointer"
                   >
                     <Minus className="w-5 h-5" />
@@ -990,32 +1675,130 @@ export default function App() {
                     <Plus className="w-5 h-5" />
                   </button>
                 </div>
+                {totalPlayers === 14 && (
+                  <p className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 mt-1.5">
+                    14 Players (7 Teams): All 7 teams advance to Playoff rounds; Top 4 advance to Semifinals.
+                  </p>
+                )}
               </div>
 
+              {/* Qualifying Games Per Team (No Repeating Opponents) */}
               <div>
                 <label className="block text-sm font-bold mb-2">
-                  Playoff Bracket Format
+                  Qualifying Games Per Team
                 </label>
-                <div className="py-2.5 px-4 rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 text-xs sm:text-sm font-semibold text-blue-800 dark:text-blue-200">
-                  8 Teams • Smart Adjacent Partner Swap (No Repeats) ➔ Semis
+                <div className="flex items-center gap-3">
+                  <button
+                    onClick={() => setMatchesPerTeam(prev => Math.max(1, prev - 1))}
+                    disabled={matchesPerTeam <= 1}
+                    className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 flex items-center justify-center font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    <Minus className="w-5 h-5" />
+                  </button>
+                  <div className="flex-1 text-center py-2.5 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 font-mono font-bold text-sm">
+                    {matchesPerTeam} / {maxQualifyingGames} Games
+                  </div>
+                  <button
+                    onClick={() => setMatchesPerTeam(prev => Math.min(maxQualifyingGames, prev + 1))}
+                    disabled={matchesPerTeam >= maxQualifyingGames}
+                    className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 flex items-center justify-center font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    <Plus className="w-5 h-5" />
+                  </button>
                 </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
+                  Up to {uniqueOpponentCap} unique opponent{uniqueOpponentCap === 1 ? '' : 's'}; repeats allowed if exceeded.
+                </p>
               </div>
 
+              {/* Playoff Advancing Teams */}
               <div>
                 <label className="block text-sm font-bold mb-2">
-                  Championship Series Format
+                  Playoff Advancing Teams
                 </label>
                 <select
-                  value={bestOfCount}
-                  onChange={(e) => setBestOfCount(parseInt(e.target.value, 10))}
-                  aria-label="Championship Best Of Format"
+                  value={playoffSize}
+                  onChange={(e) => {
+                    const nextSize = parseInt(e.target.value, 10);
+                    setPlayoffSize(nextSize);
+                    if (nextSize === 8) {
+                      setPlayoffRoundsCount(1);
+                    }
+                  }}
+                  aria-label="Playoff Advancing Teams"
                   className="w-full py-2.5 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-sm font-bold"
                 >
-                  <option value={1}>Best of 1 Game</option>
-                  <option value={3}>Best of 3 Games</option>
-                  <option value={5}>Best of 5 Games</option>
-                  <option value={7}>Best of 7 Games</option>
+                  {validPlayoffSizes.map(size => (
+                    <option key={size} value={size}>
+                      {size === numTeams ? `All ${size} Teams` : `Top ${size} Teams`}{' '}
+                      {size === 8 ? '(8-Team Bracket)' : '(Randomized Rounds)'}
+                    </option>
+                  ))}
                 </select>
+
+                {playoffSize < 8 && (
+                  <div className="mt-3">
+                    <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 mb-1.5">
+                      Playoff Rounds (Randomized Matchups)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => setPlayoffRoundsCount(prev => Math.max(1, prev - 1))}
+                        disabled={playoffRoundsCount <= 1}
+                        className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 flex items-center justify-center font-bold disabled:opacity-40 cursor-pointer"
+                      >
+                        <Minus className="w-4 h-4" />
+                      </button>
+                      <div className="flex-1 text-center py-1.5 px-2.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-950/30 font-mono font-bold text-xs text-blue-800 dark:text-blue-200">
+                        {playoffRoundsCount} {playoffRoundsCount === 1 ? 'Round' : 'Rounds'}
+                      </div>
+                      <button
+                        onClick={() => setPlayoffRoundsCount(prev => Math.min(8, prev + 1))}
+                        disabled={playoffRoundsCount >= 8}
+                        className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 flex items-center justify-center font-bold disabled:opacity-40 cursor-pointer"
+                      >
+                        <Plus className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Series Games Per Pair & Championship */}
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-sm font-bold mb-2">
+                    Playoff / Semi Games Per Pair
+                  </label>
+                  <select
+                    value={playoffBestOf}
+                    onChange={(e) => setPlayoffBestOf(parseInt(e.target.value, 10))}
+                    aria-label="Playoff Games Per Pair"
+                    className="w-full py-2.5 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-sm font-bold"
+                  >
+                    <option value={1}>Best of 1 Game</option>
+                    <option value={3}>Best of 3 Games</option>
+                    <option value={5}>Best of 5 Games</option>
+                    <option value={7}>Best of 7 Games</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 mb-1.5">
+                    Championship Series Format
+                  </label>
+                  <select
+                    value={bestOfCount}
+                    onChange={(e) => setBestOfCount(parseInt(e.target.value, 10))}
+                    aria-label="Championship Best Of Format"
+                    className="w-full py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-xs font-bold"
+                  >
+                    <option value={1}>Best of 1 Game</option>
+                    <option value={3}>Best of 3 Games</option>
+                    <option value={5}>Best of 5 Games</option>
+                    <option value={7}>Best of 7 Games</option>
+                  </select>
+                </div>
               </div>
             </div>
 
@@ -1082,7 +1865,9 @@ export default function App() {
                   </span>
                 </div>
                 <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  Top 8 teams qualify for the 8-team playoff bracket.
+                  {Math.min(playoffSize, teams.length) === teams.length
+                    ? `All ${teams.length} teams advance to the Playoff rounds.`
+                    : `Top ${Math.min(playoffSize, teams.length)} of ${teams.length} teams advance to Playoffs.`}
                 </p>
               </div>
 
@@ -1109,7 +1894,7 @@ export default function App() {
                       : 'bg-slate-200 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
                   }`}
                 >
-                  <span>Start 8-Team Playoffs</span>
+                  <span>Start Playoffs</span>
                   <ChevronRight className="w-4 h-4" />
                 </button>
               </div>
@@ -1148,9 +1933,10 @@ export default function App() {
               <div className="xl:col-span-7 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
                 <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/50 dark:bg-slate-900/40">
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    {rounds.map((roundMatches, idx) => {
+                    {rounds.map((roundObj, idx) => {
                       const rNum = idx + 1;
-                      const isComplete = roundMatches.every(m => {
+                      const roundMatches = roundObj.matches || [];
+                      const isComplete = roundMatches.length > 0 && roundMatches.every(m => {
                         const s1 = parseInt(m.score1, 10);
                         const s2 = parseInt(m.score2, 10);
                         return m.score1 !== '' && m.score2 !== '' && !isNaN(s1) && !isNaN(s2) && s1 !== s2;
@@ -1181,7 +1967,15 @@ export default function App() {
                 </div>
 
                 <div className="p-4 sm:p-5 space-y-3">
-                  {(rounds[activeRoundTab - 1] || []).map((match, mIdx) => {
+                  {rounds[activeRoundTab - 1]?.byeTeamId && teamMap[rounds[activeRoundTab - 1].byeTeamId] && (
+                    <div className="px-3.5 py-2 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200/80 dark:border-sky-800/60 text-xs font-semibold text-sky-800 dark:text-sky-200">
+                      Round {activeRoundTab} Bye: {teamMap[rounds[activeRoundTab - 1].byeTeamId].name} (
+                      {teamMap[rounds[activeRoundTab - 1].byeTeamId].playerA} &{' '}
+                      {teamMap[rounds[activeRoundTab - 1].byeTeamId].playerB})
+                    </div>
+                  )}
+
+                  {(rounds[activeRoundTab - 1]?.matches || []).map((match, mIdx) => {
                     const t1 = teamMap[match.team1Id];
                     const t2 = teamMap[match.team2Id];
                     if (!t1 || !t2) return null;
@@ -1252,7 +2046,9 @@ export default function App() {
                 <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-900/40">
                   <h3 className="font-bold text-sm sm:text-base">Qualifying Standings</h3>
                   <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-400">
-                    Top 8 Advance
+                    {Math.min(playoffSize, teams.length) === teams.length
+                      ? `All ${teams.length} Advance`
+                      : `Top ${Math.min(playoffSize, teams.length)} Advance`}
                   </span>
                 </div>
                 <div className="overflow-x-auto">
@@ -1262,13 +2058,14 @@ export default function App() {
                         <th className="py-3 pl-4 pr-2">#</th>
                         <th className="py-3 px-2">Team</th>
                         <th className="py-3 px-2 text-center">W</th>
+                        <th className="py-3 px-2 text-center">L</th>
                         <th className="py-3 px-2 text-center">Diff</th>
                         <th className="py-3 pl-2 pr-4 text-center">PF</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60 text-sm">
                       {ladderStandings.map((team, idx) => {
-                        const qualifies = idx < 8;
+                        const qualifies = idx < Math.min(playoffSize, teams.length);
                         return (
                           <tr key={team.id} className={qualifies ? 'bg-blue-50/60 dark:bg-blue-950/25' : ''}>
                             <td className="py-3 pl-4 pr-2 font-mono font-bold">
@@ -1285,6 +2082,7 @@ export default function App() {
                               </div>
                             </td>
                             <td className="py-3 px-2 text-center font-bold">{team.wins}</td>
+                            <td className="py-3 px-2 text-center font-bold text-slate-500 dark:text-slate-400">{team.losses}</td>
                             <td className={`py-3 px-2 text-center font-mono text-xs font-semibold ${
                               team.diff > 0 ? 'text-emerald-600' : team.diff < 0 ? 'text-rose-600' : 'text-slate-500'
                             }`}>
@@ -1303,185 +2101,373 @@ export default function App() {
         )}
 
         {/* ===================================================================== */}
-        {/* STAGE 2: 8-TEAM PLAYOFFS & SEMIS                                      */}
+        {/* STAGE 2: PLAYOFFS & SEMIS                                             */}
         {/* ===================================================================== */}
         {stage === 'playoffs' && (
           <div className="space-y-8">
-            {/* Playoff Header */}
-            <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-5 sm:p-6 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-              <div>
-                <h2 className="text-xl font-bold flex items-center gap-2">
-                  <Swords className="w-5 h-5 text-blue-600" />
-                  <span>Stage 2A: 8-Team Playoffs (Adjacent Partner Swap)</span>
-                </h2>
-                <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  Partners swapped between adjacent ranks (1↔2, 3↔4, 5↔6, 7↔8), checking alternative combinations if players were already partners.
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  onClick={simulatePlayoffMatches}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 transition cursor-pointer"
-                >
-                  <Play className="w-4 h-4 text-emerald-600" />
-                  <span>Simulate 4 Playoff Matches</span>
-                </button>
-                <button
-                  onClick={generateSemifinals}
-                  disabled={rankedPlayoffWinners.length < 4}
-                  className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold transition cursor-pointer ${
-                    rankedPlayoffWinners.length === 4
-                      ? 'bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/25'
-                      : 'bg-slate-200 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
-                  }`}
-                >
-                  <ArrowLeftRight className="w-4 h-4" />
-                  <span>Build Semifinals</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Swapped 8 Playoff Teams Strip */}
-            <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-5 shadow-xs">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3">
-                8 Playoff Teams After Adjacent Rank Partner Swap
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                {playoffTeams.map((t) => (
-                  <div key={t.id} className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/30">
-                    <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
-                      <span className="text-xs font-extrabold text-blue-600 dark:text-blue-400">
-                        {t.name}
+            {/* Mode A: Randomized Playoff Rounds (< 8 Teams, including 14 Players / 7 Teams) */}
+            {playoffRoundTeams.length > 0 && (
+              <>
+                <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-5 sm:p-6 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                  <div>
+                    <h2 className="text-xl font-bold flex items-center gap-2">
+                      <Swords className="w-5 h-5 text-blue-600" />
+                      <span>
+                        Stage 2: Playoff Rounds ({playoffRoundTeams.length} Teams • {playoffRoundMatches.length} Randomized {playoffRoundMatches.length === 1 ? 'Round' : 'Rounds'})
                       </span>
-                      <AltSwapBadge note={t.swapNote} />
-                    </div>
-                    <div className="flex items-center gap-1.5 text-xs font-semibold">
-                      <BadgeA /> <span className="truncate">{t.playerA}</span>
-                    </div>
-                    <div className="flex items-center gap-1.5 text-xs font-semibold mt-1">
-                      <BadgeB /> <span className="truncate">{t.playerB}</span>
-                    </div>
+                    </h2>
+                    <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+                      Each round pairs teams randomly (Best of {playoffBestOf} per pair).{' '}
+                      {playoffRoundTeams.length >= 4
+                        ? 'Top 4 teams in Playoff Standings proceed to Semifinals.'
+                        : 'Top 2 teams in Playoff Standings proceed to the Championship.'}
+                    </p>
                   </div>
-                ))}
-              </div>
-            </div>
 
-            {/* 4 Playoff Bracket Matches + Ranked Winners Leaderboard */}
-            <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-              <div className="xl:col-span-7 space-y-3.5">
-                {playoffMatches.map((m, idx) => {
-                  const t1 = playoffTeamMap[m.team1Id];
-                  const t2 = playoffTeamMap[m.team2Id];
-                  if (!t1 || !t2) return null;
-                  const s1 = parseInt(m.score1, 10);
-                  const s2 = parseInt(m.score2, 10);
-                  const hasWinner = !isNaN(s1) && !isNaN(s2) && s1 !== s2;
-                  const t1Won = hasWinner && s1 > s2;
-                  const t2Won = hasWinner && s2 > s1;
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      onClick={randomizeAllPlayoffRounds}
+                      className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-sm font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 transition cursor-pointer"
+                    >
+                      <Shuffle className="w-4 h-4 text-blue-600" />
+                      <span>Re-Randomize All</span>
+                    </button>
+                    <button
+                      onClick={simulateAllPlayoffRounds}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 transition cursor-pointer"
+                    >
+                      <Play className="w-4 h-4 text-emerald-600" />
+                      <span>Simulate All Rounds</span>
+                    </button>
+                    {canBuildSemisFromRounds && (
+                      <button
+                        onClick={generateSemifinals}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/25 transition cursor-pointer"
+                      >
+                        <ArrowLeftRight className="w-4 h-4" />
+                        <span>Top 4 ➔ Semifinals</span>
+                      </button>
+                    )}
+                    {canGoStraightToChampionshipFromRounds && (
+                      <button
+                        onClick={proceedToChampionshipFromTop2Rounds}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/25 transition cursor-pointer"
+                      >
+                        <span>Top 2 ➔ Championship</span>
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
 
-                  return (
-                    <div key={m.id} className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-xs">
-                      <div className="text-xs font-extrabold uppercase tracking-wider text-slate-400 mb-3">
-                        {m.label}
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+                  {/* Randomized Rounds & Matches */}
+                  <div className="xl:col-span-7 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
+                    <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/50 dark:bg-slate-900/40">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {playoffRoundMatches.map((rObj, idx) => {
+                          const rNum = idx + 1;
+                          return (
+                            <button
+                              key={rNum}
+                              onClick={() => setActivePlayoffRoundTab(rNum)}
+                              className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition cursor-pointer ${
+                                activePlayoffRoundTab === rNum
+                                  ? 'bg-blue-600 text-white'
+                                  : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              Round {rNum}
+                            </button>
+                          );
+                        })}
                       </div>
-                      <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
-                        <div className={`flex-1 w-full sm:w-auto text-left sm:text-right ${t1Won ? 'text-emerald-600 dark:text-emerald-400 font-bold' : ''}`}>
-                          <div className="text-sm font-bold">{t1.name} {t1Won && '• Winner'}</div>
-                          {t1.swapNote && (
-                            <div className="mt-1 flex sm:justify-end">
-                              <AltSwapBadge note={t1.swapNote} />
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => randomizeSinglePlayoffRound(activePlayoffRoundTab - 1)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 cursor-pointer"
+                        >
+                          <Shuffle className="w-3.5 h-3.5" />
+                          <span>Shuffle R{activePlayoffRoundTab}</span>
+                        </button>
+                        <button
+                          onClick={() => simulateSinglePlayoffRound(activePlayoffRoundTab - 1)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 cursor-pointer"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          <span>Sim R{activePlayoffRoundTab}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="p-4 sm:p-5 space-y-3">
+                      {playoffRoundMatches[activePlayoffRoundTab - 1]?.byeTeamId &&
+                        playoffRoundTeamMap[playoffRoundMatches[activePlayoffRoundTab - 1].byeTeamId] && (
+                          <div className="px-3.5 py-2 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200/80 dark:border-sky-800/60 text-xs font-semibold text-sky-800 dark:text-sky-200">
+                            Playoff Round {activePlayoffRoundTab} Bye:{' '}
+                            {playoffRoundTeamMap[playoffRoundMatches[activePlayoffRoundTab - 1].byeTeamId].name} (
+                            {playoffRoundTeamMap[playoffRoundMatches[activePlayoffRoundTab - 1].byeTeamId].playerA} &{' '}
+                            {playoffRoundTeamMap[playoffRoundMatches[activePlayoffRoundTab - 1].byeTeamId].playerB})
+                          </div>
+                        )}
+
+                      {(playoffRoundMatches[activePlayoffRoundTab - 1]?.matches || []).map((match, mIdx) => {
+                        const t1 = playoffRoundTeamMap[match.team1Id];
+                        const t2 = playoffRoundTeamMap[match.team2Id];
+                        if (!t1 || !t2) return null;
+                        const evalRes = evaluateSeries(match.games);
+
+                        return (
+                          <div
+                            key={match.id}
+                            className="p-4 rounded-2xl border border-slate-200/70 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-800/30 space-y-3"
+                          >
+                            <div className="flex items-center justify-between text-xs font-bold text-slate-500">
+                              <span>Pair #{mIdx + 1} • Best of {match.games.length}</span>
+                              <span>
+                                Series: {evalRes.t1Wins} - {evalRes.t2Wins}
+                              </span>
                             </div>
-                          )}
-                          <div className="text-xs mt-1 space-y-1">
-                            <div className="flex items-center sm:justify-end gap-1.5"><span>{t1.playerA}</span> <BadgeA /></div>
-                            <div className="flex items-center sm:justify-end gap-1.5"><span>{t1.playerB}</span> <BadgeB /></div>
-                          </div>
-                        </div>
 
-                        <div className="flex items-center gap-2 shrink-0">
-                          <input
-                            type="text"
-                            inputMode="numeric"
-                            maxLength={3}
-                            value={m.score1}
-                            onChange={(e) => handlePlayoffScoreChange(idx, 'score1', e.target.value)}
-                            placeholder="0"
-                            className="w-14 h-12 text-center font-bold text-base rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-                          />
-                          <span className="text-xs font-extrabold text-slate-400">VS</span>
-                          <input
-                            type="text"
-                            inputMode="numeric"
-                            maxLength={3}
-                            value={m.score2}
-                            onChange={(e) => handlePlayoffScoreChange(idx, 'score2', e.target.value)}
-                            placeholder="0"
-                            className="w-14 h-12 text-center font-bold text-base rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-                          />
-                        </div>
+                            <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+                              <div className={`flex-1 w-full sm:w-auto text-left sm:text-right ${evalRes.winnerSide === 'team1' ? 'font-bold text-emerald-600 dark:text-emerald-400' : ''}`}>
+                                <div className="text-sm font-bold">{t1.name}</div>
+                                <div className="mt-1 space-y-1 text-xs">
+                                  <div className="flex items-center sm:justify-end gap-1.5"><span>{t1.playerA}</span> <BadgeA /></div>
+                                  <div className="flex items-center sm:justify-end gap-1.5"><span>{t1.playerB}</span> <BadgeB /></div>
+                                </div>
+                              </div>
 
-                        <div className={`flex-1 w-full sm:w-auto text-left ${t2Won ? 'text-emerald-600 dark:text-emerald-400 font-bold' : ''}`}>
-                          <div className="text-sm font-bold">{t2.name} {t2Won && '• Winner'}</div>
-                          {t2.swapNote && (
-                            <div className="mt-1">
-                              <AltSwapBadge note={t2.swapNote} />
+                              <div className="space-y-2 shrink-0">
+                                {match.games.map((g, gIdx) => (
+                                  <div key={g.id} className="flex items-center gap-2">
+                                    {match.games.length > 1 && (
+                                      <span className="text-[10px] font-bold text-slate-400 w-7">G{g.gameNumber}</span>
+                                    )}
+                                    <input
+                                      type="text"
+                                      inputMode="numeric"
+                                      maxLength={3}
+                                      value={g.score1}
+                                      onChange={(e) => handlePlayoffRoundGameScore(activePlayoffRoundTab - 1, mIdx, gIdx, 'score1', e.target.value)}
+                                      placeholder="0"
+                                      className="w-12 h-10 text-center font-bold text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                                    />
+                                    <span className="text-[11px] font-extrabold text-slate-400">VS</span>
+                                    <input
+                                      type="text"
+                                      inputMode="numeric"
+                                      maxLength={3}
+                                      value={g.score2}
+                                      onChange={(e) => handlePlayoffRoundGameScore(activePlayoffRoundTab - 1, mIdx, gIdx, 'score2', e.target.value)}
+                                      placeholder="0"
+                                      className="w-12 h-10 text-center font-bold text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+
+                              <div className={`flex-1 w-full sm:w-auto text-left ${evalRes.winnerSide === 'team2' ? 'font-bold text-emerald-600 dark:text-emerald-400' : ''}`}>
+                                <div className="text-sm font-bold">{t2.name}</div>
+                                <div className="mt-1 space-y-1 text-xs">
+                                  <div className="flex items-center gap-1.5"><BadgeA /> <span>{t2.playerA}</span></div>
+                                  <div className="flex items-center gap-1.5"><BadgeB /> <span>{t2.playerB}</span></div>
+                                </div>
+                              </div>
                             </div>
-                          )}
-                          <div className="text-xs mt-1 space-y-1">
-                            <div className="flex items-center gap-1.5"><BadgeA /> <span>{t2.playerA}</span></div>
-                            <div className="flex items-center gap-1.5"><BadgeB /> <span>{t2.playerB}</span></div>
                           </div>
-                        </div>
-                      </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
-              </div>
-
-              {/* Ranked Playoff Winners by Point Differential */}
-              <div className="xl:col-span-5 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-5 shadow-xs">
-                <h3 className="font-bold text-base mb-1">Playoff Winners Ranked by Point Diff</h3>
-                <p className="text-xs text-slate-500 mb-4">
-                  Top 4 playoff winners are ranked by point differential before repeat-checked adjacent swapping for Semis.
-                </p>
-
-                {rankedPlayoffWinners.length < 4 ? (
-                  <div className="p-6 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 text-center text-sm text-slate-400">
-                    Enter scores for all 4 playoff matches to rank winners by point differential.
                   </div>
-                ) : (
-                  <div className="space-y-3">
-                    {rankedPlayoffWinners.map((w) => (
-                      <div key={w.id} className="p-3.5 rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/40 dark:bg-blue-950/20 flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-blue-600 text-white text-xs font-bold">
-                              {w.winnerRank}
-                            </span>
-                            <span className="font-bold text-sm truncate">{w.winnerLabel} ({w.name})</span>
+
+                  {/* Playoff Rounds Standings */}
+                  <div className="xl:col-span-5 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
+                    <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-900/40">
+                      <h3 className="font-bold text-sm sm:text-base">Playoff Rounds Standings</h3>
+                      <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-400">
+                        {playoffRoundTeams.length >= 4 ? 'Top 4 to Semis' : 'Top 2 to Final'}
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                      <tr className="border-b border-slate-100 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-400">
+                        <th className="py-3 pl-4 pr-2">#</th>
+                        <th className="py-3 px-2">Team</th>
+                        <th className="py-3 px-2 text-center">W</th>
+                        <th className="py-3 px-2 text-center">L</th>
+                        <th className="py-3 pl-2 pr-4 text-center">Diff</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60 text-sm">
+                      {playoffRoundStandings.map((st, idx) => {
+                        const advances = playoffRoundTeams.length >= 4 ? idx < 4 : idx < 2;
+                        return (
+                          <tr key={st.id} className={advances ? 'bg-blue-50/60 dark:bg-blue-950/25' : ''}>
+                            <td className="py-3 pl-4 pr-2 font-mono font-bold">
+                              <span className={`inline-flex items-center justify-center w-6 h-6 rounded-full text-xs ${
+                                advances ? 'bg-blue-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-500'
+                              }`}>
+                                {idx + 1}
+                              </span>
+                            </td>
+                            <td className="py-3 px-2">
+                              <div className="font-bold">{st.name}</div>
+                              <div className="text-xs text-slate-500 truncate">{st.playerA} & {st.playerB}</div>
+                            </td>
+                            <td className="py-3 px-2 text-center font-bold">{st.seriesWins}</td>
+                            <td className="py-3 px-2 text-center font-bold text-slate-500 dark:text-slate-400">{st.seriesLosses}</td>
+                            <td className={`py-3 pl-2 pr-4 text-center font-mono text-xs font-semibold ${
+                              st.diff > 0 ? 'text-emerald-600' : st.diff < 0 ? 'text-rose-600' : 'text-slate-500'
+                            }`}>
+                              {st.diff > 0 ? `+${st.diff}` : st.diff}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* Mode B: 8-Team Playoff Bracket */}
+            {playoffTeams.length === 8 && (
+              <>
+                <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-5 sm:p-6 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                  <div>
+                    <h2 className="text-xl font-bold flex items-center gap-2">
+                      <Swords className="w-5 h-5 text-blue-600" />
+                      <span>Stage 2A: 8-Team Playoffs (Best of {playoffBestOf})</span>
+                    </h2>
+                    <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+                      Partners swapped between adjacent ranks (1↔2, 3↔4, 5↔6, 7↔8) with repeat-partnership protection.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      onClick={simulateAllPlayoffSeries}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 transition cursor-pointer"
+                    >
+                      <Play className="w-4 h-4 text-emerald-600" />
+                      <span>Simulate 4 Playoff Series</span>
+                    </button>
+                    <button
+                      onClick={generateSemifinals}
+                      disabled={rankedPlayoffWinners.length < 4}
+                      className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold transition cursor-pointer ${
+                        rankedPlayoffWinners.length === 4
+                          ? 'bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/25'
+                          : 'bg-slate-200 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
+                      }`}
+                    >
+                      <ArrowLeftRight className="w-4 h-4" />
+                      <span>Build Semifinals</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+                  <div className="xl:col-span-7 space-y-3.5">
+                    {playoffMatches.map((m, idx) => {
+                      const t1 = playoffTeamMap[m.team1Id];
+                      const t2 = playoffTeamMap[m.team2Id];
+                      if (!t1 || !t2) return null;
+                      const evalRes = evaluateSeries(m.games);
+
+                      return (
+                        <div key={m.id} className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-3">
+                          <div className="flex items-center justify-between text-xs font-extrabold uppercase tracking-wider text-slate-400">
+                            <span>{m.label}</span>
+                            <span>Series {evalRes.t1Wins} - {evalRes.t2Wins}</span>
                           </div>
-                          <div className="text-xs text-slate-600 dark:text-slate-300 mt-1 truncate">
-                            {w.playerA} & {w.playerB}
+                          <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+                            <div className={`flex-1 w-full sm:w-auto text-left sm:text-right ${evalRes.winnerSide === 'team1' ? 'text-emerald-600 dark:text-emerald-400 font-bold' : ''}`}>
+                              <div className="text-sm font-bold">{t1.name}</div>
+                              <div className="text-xs mt-1 space-y-1">
+                                <div className="flex items-center sm:justify-end gap-1.5"><span>{t1.playerA}</span> <BadgeA /></div>
+                                <div className="flex items-center sm:justify-end gap-1.5"><span>{t1.playerB}</span> <BadgeB /></div>
+                              </div>
+                            </div>
+
+                            <div className="space-y-2 shrink-0">
+                              {m.games.map((g, gIdx) => (
+                                <div key={g.id} className="flex items-center gap-2">
+                                  {m.games.length > 1 && (
+                                    <span className="text-[10px] font-bold text-slate-400 w-7">G{g.gameNumber}</span>
+                                  )}
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    maxLength={3}
+                                    value={g.score1}
+                                    onChange={(e) => handlePlayoffGameScoreChange(idx, gIdx, 'score1', e.target.value)}
+                                    placeholder="0"
+                                    className="w-12 h-10 text-center font-bold text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                                  />
+                                  <span className="text-[11px] font-extrabold text-slate-400">VS</span>
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    maxLength={3}
+                                    value={g.score2}
+                                    onChange={(e) => handlePlayoffGameScoreChange(idx, gIdx, 'score2', e.target.value)}
+                                    placeholder="0"
+                                    className="w-12 h-10 text-center font-bold text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                                  />
+                                </div>
+                              ))}
+                            </div>
+
+                            <div className={`flex-1 w-full sm:w-auto text-left ${evalRes.winnerSide === 'team2' ? 'text-emerald-600 dark:text-emerald-400 font-bold' : ''}`}>
+                              <div className="text-sm font-bold">{t2.name}</div>
+                              <div className="text-xs mt-1 space-y-1">
+                                <div className="flex items-center gap-1.5"><BadgeA /> <span>{t2.playerA}</span></div>
+                                <div className="flex items-center gap-1.5"><BadgeB /> <span>{t2.playerB}</span></div>
+                              </div>
+                            </div>
                           </div>
                         </div>
-                        <div className="text-right shrink-0">
-                          <div className="font-mono font-extrabold text-sm text-emerald-600 dark:text-emerald-400">
-                            {w.pointDiff > 0 ? `+${w.pointDiff}` : w.pointDiff} Diff
-                          </div>
-                          <div className="text-[11px] font-mono text-slate-400">
-                            {w.pf} - {w.pa}
-                          </div>
-                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="xl:col-span-5 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-5 shadow-xs">
+                    <h3 className="font-bold text-base mb-1">Playoff Winners Ranked by Point Diff</h3>
+                    <p className="text-xs text-slate-500 mb-4">
+                      Top 4 playoff winners advance to Semifinals after repeat-checked adjacent partner swap.
+                    </p>
+                    {rankedPlayoffWinners.length < 4 ? (
+                      <div className="p-6 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 text-center text-sm text-slate-400">
+                        Complete all 4 playoff series to rank winners.
                       </div>
-                    ))}
+                    ) : (
+                      <div className="space-y-3">
+                        {rankedPlayoffWinners.map((w) => (
+                          <div key={w.id} className="p-3.5 rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/40 dark:bg-blue-950/20 flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="font-bold text-sm truncate">{w.winnerLabel} ({w.name})</div>
+                              <div className="text-xs text-slate-600 dark:text-slate-300 mt-1 truncate">{w.playerA} & {w.playerB}</div>
+                            </div>
+                            <div className="text-right shrink-0 font-mono font-extrabold text-sm text-emerald-600 dark:text-emerald-400">
+                              {w.pointDiff > 0 ? `+${w.pointDiff}` : w.pointDiff} Diff
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
-            </div>
+                </div>
+              </>
+            )}
 
             {/* ================================================================= */}
-            {/* STAGE 2B: SEMIFINALS SECTION                                      */}
+            {/* SEMIFINALS SECTION (SHARED BY TOP-4 ROUNDS & 8-TEAM BRACKET)      */}
             {/* ================================================================= */}
             {semiMatches.length > 0 && (
               <div className="bg-white dark:bg-slate-900 rounded-3xl border border-blue-200 dark:border-blue-900/70 p-5 sm:p-6 shadow-xs space-y-5">
@@ -1489,23 +2475,23 @@ export default function App() {
                   <div>
                     <h3 className="text-lg font-bold flex items-center gap-2">
                       <Swords className="w-5 h-5 text-blue-600" />
-                      <span>Stage 2B: Semifinals (Repeat-Checked Adjacent Winners)</span>
+                      <span>Semifinals — Best of {playoffBestOf} (Top 4 Advancing)</span>
                     </h3>
                     <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-                      Adjacent winner partners swapped (1↔2, 3↔4) with automatic alternate swap fallback to prevent repeat partnerships.
+                      Adjacent winner partners swapped (1↔2, 3↔4) with repeat-partnership protection.
                     </p>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2.5">
                     <button
-                      onClick={simulateSemifinals}
+                      onClick={simulateAllSemifinals}
                       className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 transition cursor-pointer"
                     >
                       <Play className="w-4 h-4 text-emerald-600" />
                       <span>Simulate Semis</span>
                     </button>
                     <button
-                      onClick={proceedToChampionship}
+                      onClick={proceedToChampionshipFromSemis}
                       disabled={semifinalWinners.length < 2}
                       className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold transition cursor-pointer ${
                         semifinalWinners.length === 2
@@ -1521,69 +2507,56 @@ export default function App() {
 
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                   {semiMatches.map((sm, idx) => {
-                    const s1 = parseInt(sm.score1, 10);
-                    const s2 = parseInt(sm.score2, 10);
-                    const hasWinner = !isNaN(s1) && !isNaN(s2) && s1 !== s2;
-                    const t1Won = hasWinner && s1 > s2;
-                    const t2Won = hasWinner && s2 > s1;
-
+                    const evalRes = evaluateSeries(sm.games);
                     return (
                       <div key={sm.id} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 space-y-3">
-                        <div className="text-xs font-extrabold uppercase tracking-wider text-blue-600 dark:text-blue-400">
-                          {sm.label}
+                        <div className="flex items-center justify-between text-xs font-extrabold uppercase tracking-wider text-blue-600 dark:text-blue-400">
+                          <span>{sm.label}</span>
+                          <span>Series {evalRes.t1Wins} - {evalRes.t2Wins}</span>
                         </div>
                         <div className="flex items-center justify-between gap-3">
-                          <div className={`flex-1 min-w-0 ${t1Won ? 'text-emerald-600 dark:text-emerald-400 font-bold' : ''}`}>
-                            <div className="text-sm font-bold truncate">{sm.team1.name} {t1Won && '• Finalist'}</div>
-                            {sm.team1.swapNote && (
-                              <div className="mt-1">
-                                <AltSwapBadge note={sm.team1.swapNote} />
-                              </div>
-                            )}
+                          <div className={`flex-1 min-w-0 ${evalRes.winnerSide === 'team1' ? 'text-emerald-600 dark:text-emerald-400 font-bold' : ''}`}>
+                            <div className="text-sm font-bold truncate">{sm.team1.name}</div>
+                            {sm.team1.swapNote && <div className="mt-1"><AltSwapBadge note={sm.team1.swapNote} /></div>}
                             <div className="mt-1 space-y-1 text-xs">
-                              <div className="flex items-center gap-1.5">
-                                <BadgeA /> <span className="truncate">{sm.team1.playerA}</span>
-                              </div>
-                              <div className="flex items-center gap-1.5">
-                                <BadgeB /> <span className="truncate">{sm.team1.playerB}</span>
-                              </div>
+                              <div className="flex items-center gap-1.5"><BadgeA /> <span className="truncate">{sm.team1.playerA}</span></div>
+                              <div className="flex items-center gap-1.5"><BadgeB /> <span className="truncate">{sm.team1.playerB}</span></div>
                             </div>
                           </div>
-                          <div className="flex items-center gap-2 shrink-0">
-                            <input
-                              type="text"
-                              inputMode="numeric"
-                              maxLength={3}
-                              value={sm.score1}
-                              onChange={(e) => handleSemiScoreChange(idx, 'score1', e.target.value)}
-                              placeholder="0"
-                              className="w-14 h-11 text-center font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                            />
-                            <span className="text-xs font-bold text-slate-400">VS</span>
-                            <input
-                              type="text"
-                              inputMode="numeric"
-                              maxLength={3}
-                              value={sm.score2}
-                              onChange={(e) => handleSemiScoreChange(idx, 'score2', e.target.value)}
-                              placeholder="0"
-                              className="w-14 h-11 text-center font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                            />
+
+                          <div className="space-y-1.5 shrink-0">
+                            {sm.games.map((g, gIdx) => (
+                              <div key={g.id} className="flex items-center gap-1.5">
+                                {sm.games.length > 1 && <span className="text-[10px] font-bold text-slate-400 w-6">G{g.gameNumber}</span>}
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  maxLength={3}
+                                  value={g.score1}
+                                  onChange={(e) => handleSemiGameScoreChange(idx, gIdx, 'score1', e.target.value)}
+                                  placeholder="0"
+                                  className="w-12 h-9 text-center text-sm font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                                />
+                                <span className="text-[10px] font-bold text-slate-400">VS</span>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  maxLength={3}
+                                  value={g.score2}
+                                  onChange={(e) => handleSemiGameScoreChange(idx, gIdx, 'score2', e.target.value)}
+                                  placeholder="0"
+                                  className="w-12 h-9 text-center text-sm font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                                />
+                              </div>
+                            ))}
                           </div>
-                          <div className={`flex-1 text-right min-w-0 ${t2Won ? 'text-emerald-600 dark:text-emerald-400 font-bold' : ''}`}>
-                            <div className="text-sm font-bold truncate">{sm.team2.name} {t2Won && '• Finalist'}</div>
-                            {sm.team2.swapNote && (
-                              <div className="mt-1 flex justify-end">
-                                <AltSwapBadge note={sm.team2.swapNote} />
-                              </div>
-                            )}
+
+                          <div className={`flex-1 text-right min-w-0 ${evalRes.winnerSide === 'team2' ? 'text-emerald-600 dark:text-emerald-400 font-bold' : ''}`}>
+                            <div className="text-sm font-bold truncate">{sm.team2.name}</div>
+                            {sm.team2.swapNote && <div className="mt-1 flex justify-end"><AltSwapBadge note={sm.team2.swapNote} /></div>}
                             <div className="mt-1 space-y-1 text-xs">
-                              <div className="flex items-center justify-end gap-1.5">
-                                <span className="truncate">{sm.team2.playerA}</span> <BadgeA />
-                              </div>
-                              <div className="flex items-center justify-end gap-1.5">
-                                <span className="truncate">{sm.team2.playerB}</span> <BadgeB />
-                              </div>
+                              <div className="flex items-center justify-end gap-1.5"><span className="truncate">{sm.team2.playerA}</span> <BadgeA /></div>
+                              <div className="flex items-center justify-end gap-1.5"><span className="truncate">{sm.team2.playerB}</span> <BadgeB /></div>
                             </div>
                           </div>
                         </div>
@@ -1597,7 +2570,7 @@ export default function App() {
         )}
 
         {/* ===================================================================== */}
-        {/* STAGE 3: CHAMPIONSHIP (SWAPPED WINNERS + BEST OF N)                   */}
+        {/* STAGE 3: CHAMPIONSHIP                                                 */}
         {/* ===================================================================== */}
         {stage === 'championship' && championshipTeams && (
           <div className="space-y-6">
@@ -1608,7 +2581,7 @@ export default function App() {
                   <span>Stage 3: Championship — Best of {bestOfCount}</span>
                 </h2>
                 <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  Semifinal winners swapped partners with repeat-partnership prevention. First to {championshipSummary?.winsNeeded} game win(s) takes the title.
+                  First to {championshipSummary?.winsNeeded} game win(s) claims the title.
                 </p>
               </div>
 
@@ -1618,14 +2591,7 @@ export default function App() {
                   onChange={(e) => {
                     const nextBo = parseInt(e.target.value, 10);
                     setBestOfCount(nextBo);
-                    setChampionshipMatches(
-                      Array.from({ length: nextBo }, (_, idx) => ({
-                        id: `CG-${idx + 1}`,
-                        gameNumber: idx + 1,
-                        score1: '',
-                        score2: ''
-                      }))
-                    );
+                    setChampionshipMatches(createSeriesGames('CG', nextBo));
                   }}
                   aria-label="Select Championship Best Of"
                   className="py-2.5 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-bold"

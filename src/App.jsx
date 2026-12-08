@@ -962,12 +962,14 @@ export default function App() {
     setChampionshipMatches([]);
 
     if (effectivePlayoffSize < 8) {
-      const roundsBuilt = buildRandomizedPlayoffRounds(advancing, playoffRoundsCount, playoffBestOf);
+      const qualifyingHistory = buildPastPartnershipsSet({ includeQualifying: true });
+      const swappedAdvancing = swapAdjacentRankPartners(advancing, 'PR', qualifyingHistory);
+      const roundsBuilt = buildRandomizedPlayoffRounds(swappedAdvancing, playoffRoundsCount, playoffBestOf);
       if (!roundsBuilt) {
         setErrorMsg('Could not generate randomized playoff rounds. Please try again.');
         return;
       }
-      setPlayoffRoundTeams(advancing);
+      setPlayoffRoundTeams(swappedAdvancing);
       setPlayoffRoundMatches(roundsBuilt);
       setActivePlayoffRoundTab(1);
       setPlayoffTeams([]);

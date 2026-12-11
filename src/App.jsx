@@ -1,2096 +1,1500 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Trophy,
   Users,
-  Shuffle,
+  Calendar,
   Play,
   RotateCcw,
-  Award,
-  CheckCircle2,
-  ChevronRight,
   Sparkles,
-  Swords,
-  ListOrdered,
-  UserPlus,
+  CheckCircle2,
   AlertCircle,
-  Plus,
-  Minus,
-  ArrowLeftRight,
-  ShieldCheck
+  Award,
+  Shuffle,
+  Copy,
+  Check,
+  ChevronRight,
+  Swords,
+  ShieldCheck,
+  LayoutGrid,
+  Settings,
+  UserPlus,
+  Zap
 } from 'lucide-react';
 
+// Sample player pool for quick population
 const SAMPLE_NAMES = [
-  "Alex Rivera", "Jordan Lee", "Taylor Kim", "Morgan Vance",
-  "Casey Chen", "Riley Brooks", "Jamie Patel", "Quinn Murphy",
-  "Avery Cruz", "Dakota Reyes", "Skyler Santos", "Cameron Diaz",
-  "Reese Navarro", "Rowan Gomez", "Finley Torres", "Hayden Silva",
-  "Emerson Ortiz", "Parker Ramos", "Sawyer Morales", "Peyton Castro",
-  "Blake Mendoza", "Charlie Flores", "Drew Bautista", "Elliot Aquino",
-  "Logan Reed", "Morgan Fox", "Jesse James", "Sammy Davis",
-  "Pat Smith", "Chris Taylor", "Terry Johnson", "Robin Hood"
+  "Alex Rivera", "Jordan Cruz", "Taylor Santos", "Morgan Reyes",
+  "Casey Mendoza", "Riley Bautista", "Jamie Lim", "Quinn Tan",
+  "Avery Garcia", "Dakota Torres", "Skyler Ramos", "Reese Navarro",
+  "Cameron Aquino", "Drew Fernandez", "Logan Castillo", "Parker Morales",
+  "Rowan Villareal", "Hayden Del Rosario", "Emerson Gomez", "Finley Diaz",
+  "Charlie Perez", "Blake Flores", "Kendall Ortega", "Sawyer Silva",
+  "Harper Castro", "Marley Chavez", "Phoenix Gutierrez", "Sage Ruiz",
+  "Indigo Salazar", "Remy Marquez", "River Sandoval", "Dakota Solis"
 ];
 
 /**
- * Generates a normalized, case-insensitive key for a pair of players
- * so we can reliably detect if two players were already partners in an earlier stage.
+ * Constraint-driven Matchmaking Algorithm for Individual Rotating-Partner Doubles
+ * 
+ * Goals:
+ * 1. Exact gamesPerPlayer for each of the N players (requires (N * gamesPerPlayer) % 4 === 0).
+ * 2. Strict avoidance of repeating partners (max 1 time together).
+ * 3. Strict avoidance of repeating opponents (max 1 or minimal times against).
+ * 4. Organize matches into conflict-free rounds (a player plays at most once per round, up to `courts` matches per round).
  */
-const getPairKey = (player1, player2) => {
-  return [String(player1).trim().toLowerCase(), String(player2).trim().toLowerCase()]
-    .sort()
-    .join('::');
-};
-
-/**
- * Returns a shuffled shallow copy of an array using Fisher-Yates.
- */
-const shuffleArray = (arr) => {
-  const copy = [...arr];
-  for (let i = copy.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [copy[i], copy[j]] = [copy[j], copy[i]];
+function generateEliminationSchedule(players, gamesPerPlayer, courtsCount) {
+  const N = players.length;
+  const totalSlots = N * gamesPerPlayer;
+  if (totalSlots % 4 !== 0) {
+    throw new Error(`Total player slots (${N} × ${gamesPerPlayer} = ${totalSlots}) must be divisible by 4.`);
   }
-  return copy;
-};
+  const totalMatches = totalSlots / 4;
 
-/**
- * Returns valid playoff team advancement counts based on total qualifying teams.
- * - For 14 players (7 teams), all 7 teams advance to playoff rounds.
- * - For smaller rosters (< 8 teams), supports all teams or even subsets (down to 2).
- * - For 8+ teams, supports 2, 4, 6, or 8 teams.
- */
-const getValidPlayoffSizes = (numTeams) => {
-  if (numTeams <= 2) return [numTeams];
-  if (numTeams === 7) return [7];
-  const candidates = [2, 4, 6, 8].filter(size => size <= numTeams);
-  if (!candidates.includes(numTeams) && numTeams < 8) {
-    candidates.push(numTeams);
-  }
-  return Array.from(new Set(candidates)).sort((a, b) => a - b);
-};
+  // Helper to run one randomized greedy/local-search attempt
+  const buildAttempt = (seedOffset) => {
+    const remaining = new Array(N).fill(gamesPerPlayer);
+    const partnerCount = Array.from({ length: N }, () => new Array(N).fill(0));
+    const opponentCount = Array.from({ length: N }, () => new Array(N).fill(0));
+    const matches = [];
 
-/**
- * Picks a sensible default playoff team count for a given number of qualifying teams.
- */
-const getDefaultPlayoffSize = (numTeams) => {
-  if (numTeams === 7) return 7;
-  if (numTeams >= 8) return 8;
-  return numTeams;
-};
-
-/**
- * Returns the maximum qualifying games per team allowed in setup.
- */
-const getMaxQualifyingGamesPerTeam = (numTeams) => {
-  return Math.max(1, Math.min(20, numTeams * 2));
-};
-
-/**
- * Builds a qualifying schedule where each of the N teams plays `gamesPerTeam` matches.
- * Prioritizes non-repeating opponents first, and falls back to repeating matchups
- * only when a strictly non-repeating schedule cannot be formed.
- */
-const buildQualifyingSchedule = (qualifyingTeams, gamesPerTeam) => {
-  const numTeams = qualifyingTeams.length;
-  const maxAllowed = getMaxQualifyingGamesPerTeam(numTeams);
-  if (numTeams < 2 || gamesPerTeam < 1 || gamesPerTeam > maxAllowed) {
-    return null;
-  }
-
-  // Total team-match appearances = numTeams * gamesPerTeam.
-  // If odd (e.g. 3 teams * 1 game = 3), floor to even match slots and distribute remaining games cleanly.
-  const totalAppearances = numTeams * gamesPerTeam;
-  const totalMatchSlots = Math.floor(totalAppearances / 2);
-  const matchesPerRound = Math.floor(numTeams / 2);
-  const fullRoundsCount = Math.floor(totalMatchSlots / matchesPerRound);
-  const leftoverMatchesCount = totalMatchSlots % matchesPerRound;
-
-  const oppositionHistory = {};
-  const byeHistory = {};
-  const gamesPlayedCount = {};
-  qualifyingTeams.forEach(t => {
-    oppositionHistory[t.id] = new Set();
-    byeHistory[t.id] = 0;
-    gamesPlayedCount[t.id] = 0;
-  });
-
-  // Helper to solve a set of `targetMatchCount` disjoint pairs where each team appears at most once.
-  // When `allowRepeats` is true, picks the opponent with the fewest prior meetings so repeats are minimized.
-  const solveDisjointPairSet = (targetMatchCount, preferredByeId = null, allowRepeats = false) => {
-    const candidateTeams = qualifyingTeams.filter(t => {
-      if (preferredByeId && t.id === preferredByeId) return false;
-      return gamesPlayedCount[t.id] < gamesPerTeam;
-    });
-
-    if (candidateTeams.length < targetMatchCount * 2) {
-      return null;
-    }
-
-    for (let attempt = 0; attempt < 250; attempt++) {
-      const pool = shuffleArray([...candidateTeams]);
-      const pickedPairs = [];
-      const usedIds = new Set();
-      let failed = false;
-
-      pool.sort((a, b) => {
-        const remA = gamesPerTeam - gamesPlayedCount[a.id];
-        const remB = gamesPerTeam - gamesPlayedCount[b.id];
-        if (remB !== remA) return remB - remA;
-        return Math.random() - 0.5;
-      });
-
-      while (pickedPairs.length < targetMatchCount && pool.length > 0) {
-        const t1 = pool.shift();
-        if (!t1 || usedIds.has(t1.id) || gamesPlayedCount[t1.id] >= gamesPerTeam) continue;
-
-        const nonRepeatOpponents = pool.filter(
-          t2 =>
-            !usedIds.has(t2.id) &&
-            gamesPlayedCount[t2.id] < gamesPerTeam &&
-            !oppositionHistory[t1.id].has(t2.id)
-        );
-
-        let possibleOpponents = nonRepeatOpponents;
-        if (possibleOpponents.length === 0) {
-          if (!allowRepeats) {
-            failed = true;
-            break;
-          }
-          possibleOpponents = pool.filter(
-            t2 => !usedIds.has(t2.id) && gamesPlayedCount[t2.id] < gamesPerTeam
-          );
-        }
-
-        if (possibleOpponents.length === 0) {
-          failed = true;
-          break;
-        }
-
-        possibleOpponents.sort((a, b) => {
-          const remA = gamesPerTeam - gamesPlayedCount[a.id];
-          const remB = gamesPerTeam - gamesPlayedCount[b.id];
-          if (remB !== remA) return remB - remA;
-          return Math.random() - 0.5;
-        });
-
-        const t2 = possibleOpponents[0];
-        const idxT2 = pool.findIndex(item => item.id === t2.id);
-        if (idxT2 !== -1) pool.splice(idxT2, 1);
-
-        usedIds.add(t1.id);
-        usedIds.add(t2.id);
-        pickedPairs.push([t1, t2]);
+    // Deterministic-ish shuffle with randomness
+    const shuffledIndices = (arr) => {
+      const copy = [...arr];
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [copy[i], copy[j]] = [copy[j], copy[i]];
       }
-
-      if (!failed && pickedPairs.length === targetMatchCount) {
-        return pickedPairs;
-      }
-    }
-
-    return null;
-  };
-
-  const tryBuildWithRepeatMode = (allowRepeats) => {
-    const localOpp = {};
-    const localBye = {};
-    const localCount = {};
-    qualifyingTeams.forEach(t => {
-      localOpp[t.id] = new Set();
-      localBye[t.id] = 0;
-      localCount[t.id] = 0;
-    });
-
-    // Swap active trackers into closure helpers by temporarily assigning
-    const origOpp = Object.assign({}, oppositionHistory);
-    const origBye = Object.assign({}, byeHistory);
-    const origCount = Object.assign({}, gamesPlayedCount);
-
-    qualifyingTeams.forEach(t => {
-      oppositionHistory[t.id] = localOpp[t.id];
-      byeHistory[t.id] = localBye[t.id];
-      gamesPlayedCount[t.id] = localCount[t.id];
-    });
-
-    const restore = () => {
-      qualifyingTeams.forEach(t => {
-        oppositionHistory[t.id] = origOpp[t.id];
-        byeHistory[t.id] = origBye[t.id];
-        gamesPlayedCount[t.id] = origCount[t.id];
-      });
+      return copy;
     };
 
-    const generatedRounds = [];
-    let matchCounter = 1;
-    let hadRepeatedMatchup = false;
+    for (let m = 0; m < totalMatches; m++) {
+      // Sort players by most remaining games first (with random tie-break)
+      const candidates = shuffledIndices(Array.from({ length: N }, (_, i) => i))
+        .filter((idx) => remaining[idx] > 0)
+        .sort((a, b) => remaining[b] - remaining[a]);
 
-    for (let r = 1; r <= fullRoundsCount; r++) {
-      let byeTeam = null;
-      if (numTeams % 2 === 1) {
-        const sortedForBye = shuffleArray([...qualifyingTeams]).sort((a, b) => {
-          if (gamesPlayedCount[a.id] !== gamesPlayedCount[b.id]) {
-            return gamesPlayedCount[b.id] - gamesPlayedCount[a.id];
+      if (candidates.length < 4) return null;
+
+      // Anchor on the player with the highest remaining games
+      const p1 = candidates[0];
+      const pool = candidates.slice(1);
+
+      let bestQuartet = null;
+      let bestCost = Infinity;
+
+      // Search combinations around p1 (limit search space for large N while keeping optimal quality)
+      const searchLimit = Math.min(pool.length, 16);
+      const subPool = pool.slice(0, searchLimit);
+
+      for (let i = 0; i < subPool.length; i++) {
+        const p2 = subPool[i];
+        for (let j = i + 1; j < subPool.length; j++) {
+          const p3 = subPool[j];
+          for (let k = j + 1; k < subPool.length; k++) {
+            const p4 = subPool[k];
+
+            // Urgency bonus: encourage picking players with higher remaining games
+            const urgencyPenalty =
+              (gamesPerPlayer - remaining[p2]) * 2 +
+              (gamesPerPlayer - remaining[p3]) * 2 +
+              (gamesPerPlayer - remaining[p4]) * 2;
+
+            // Evaluate all 3 possible 2v2 pairings of {p1, p2, p3, p4}
+            const splits = [
+              [[p1, p2], [p3, p4]],
+              [[p1, p3], [p2, p4]],
+              [[p1, p4], [p2, p3]],
+            ];
+
+            for (const [[a, b], [c, d]] of splits) {
+              const pRep = partnerCount[a][b] + partnerCount[c][d];
+              const oRep =
+                opponentCount[a][c] +
+                opponentCount[a][d] +
+                opponentCount[b][c] +
+                opponentCount[b][d];
+
+              // Heavy penalty for repeat partners (10000), strong penalty for repeat opponents (500)
+              const cost = pRep * 10000 + oRep * 500 + urgencyPenalty + Math.random() * 5;
+              if (cost < bestCost) {
+                bestCost = cost;
+                bestQuartet = { team1: [a, b], team2: [c, d], pRep, oRep };
+              }
+            }
           }
-          if (byeHistory[a.id] !== byeHistory[b.id]) {
-            return byeHistory[a.id] - byeHistory[b.id];
-          }
-          return Math.random() - 0.5;
-        });
-        byeTeam = sortedForBye[0] || null;
-      }
-
-      const pairs = solveDisjointPairSet(matchesPerRound, byeTeam ? byeTeam.id : null, allowRepeats);
-      if (!pairs) {
-        restore();
-        return null;
-      }
-
-      if (byeTeam) {
-        byeHistory[byeTeam.id] += 1;
-      }
-
-      const roundMatches = pairs.map(([t1, t2], idx) => {
-        if (oppositionHistory[t1.id].has(t2.id)) {
-          hadRepeatedMatchup = true;
         }
-        oppositionHistory[t1.id].add(t2.id);
-        oppositionHistory[t2.id].add(t1.id);
-        gamesPlayedCount[t1.id] += 1;
-        gamesPlayedCount[t2.id] += 1;
-        const mNum = matchCounter++;
-        return {
-          id: `Q-R${r}-M${idx + 1}`,
-          matchNumber: mNum,
-          round: r,
-          team1Id: t1.id,
-          team2Id: t2.id,
-          games: createSeriesGames(`Q-R${r}-M${idx + 1}`, 1),
-          score1: '',
-          score2: ''
-        };
+      }
+
+      if (!bestQuartet) return null;
+
+      const { team1, team2 } = bestQuartet;
+      const [a, b] = team1;
+      const [c, d] = team2;
+
+      [a, b, c, d].forEach((p) => {
+        remaining[p] -= 1;
       });
 
-      generatedRounds.push({
-        roundNumber: r,
-        byeTeamId: byeTeam ? byeTeam.id : null,
-        matches: roundMatches
+      partnerCount[a][b] += 1;
+      partnerCount[b][a] += 1;
+      partnerCount[c][d] += 1;
+      partnerCount[d][c] += 1;
+
+      for (const t1 of team1) {
+        for (const t2 of team2) {
+          opponentCount[t1][t2] += 1;
+          opponentCount[t2][t1] += 1;
+        }
+      }
+
+      matches.push({
+        id: `elim-m-${m + 1}`,
+        matchNumber: m + 1,
+        team1: [players[a].id, players[b].id],
+        team2: [players[c].id, players[d].id],
+        score1: '',
+        score2: '',
+        round: 1,
+        court: 1,
       });
     }
 
-    if (leftoverMatchesCount > 0) {
-      const extraPairs = solveDisjointPairSet(leftoverMatchesCount, null, allowRepeats);
-      if (!extraPairs) {
-        restore();
-        return null;
+    // Calculate total constraint violations
+    let repeatedPartners = 0;
+    let repeatedOpponents = 0;
+    for (let i = 0; i < N; i++) {
+      for (let j = i + 1; j < N; j++) {
+        if (partnerCount[i][j] > 1) repeatedPartners += partnerCount[i][j] - 1;
+        if (opponentCount[i][j] > 1) repeatedOpponents += opponentCount[i][j] - 1;
       }
-
-      const extraRoundNum = generatedRounds.length + 1;
-      const extraMatches = extraPairs.map(([t1, t2], idx) => {
-        if (oppositionHistory[t1.id].has(t2.id)) {
-          hadRepeatedMatchup = true;
-        }
-        oppositionHistory[t1.id].add(t2.id);
-        oppositionHistory[t2.id].add(t1.id);
-        gamesPlayedCount[t1.id] += 1;
-        gamesPlayedCount[t2.id] += 1;
-        return {
-          id: `Q-R${extraRoundNum}-M${idx + 1}`,
-          matchNumber: matchCounter++,
-          round: extraRoundNum,
-          team1Id: t1.id,
-          team2Id: t2.id,
-          games: createSeriesGames(`Q-R${extraRoundNum}-M${idx + 1}`, 1),
-          score1: '',
-          score2: ''
-        };
-      });
-
-      generatedRounds.push({
-        roundNumber: extraRoundNum,
-        byeTeamId: null,
-        matches: extraMatches
-      });
     }
 
-    restore();
-    return {
-      rounds: generatedRounds,
-      hasRepeats: hadRepeatedMatchup
-    };
+    return { matches, repeatedPartners, repeatedOpponents };
   };
 
-  // First try strictly non-repeating schedule; if impossible, allow repeating matchups
-  const strictResult = tryBuildWithRepeatMode(false);
-  if (strictResult && strictResult.rounds.length > 0) {
-    return strictResult.rounds;
+  // Run multi-start optimization (up to 160 attempts) to find a zero-conflict schedule
+  let bestResult = null;
+  for (let attempt = 0; attempt < 160; attempt++) {
+    const res = buildAttempt(attempt);
+    if (!res) continue;
+    if (
+      !bestResult ||
+      res.repeatedPartners < bestResult.repeatedPartners ||
+      (res.repeatedPartners === bestResult.repeatedPartners &&
+        res.repeatedOpponents < bestResult.repeatedOpponents)
+    ) {
+      bestResult = res;
+      if (res.repeatedPartners === 0 && res.repeatedOpponents === 0) {
+        break; // Optimal zero-repeat schedule found
+      }
+    }
   }
 
-  const fallbackResult = tryBuildWithRepeatMode(true);
-  if (fallbackResult && fallbackResult.rounds.length > 0) {
-    return fallbackResult.rounds;
+  if (!bestResult) {
+    throw new Error("Could not generate a valid schedule with current settings. Try adjusting players or games.");
   }
 
-  return null;
-};
+  // Assign matches into conflict-free Rounds respecting court count
+  const unscheduled = [...bestResult.matches];
+  const scheduled = [];
+  let roundNum = 1;
 
-/**
- * Creates a Best-of-N series of game slots for a matchup.
- */
-const createSeriesGames = (idPrefix, bestOf) => {
-  return Array.from({ length: bestOf }, (_, idx) => ({
-    id: `${idPrefix}-G${idx + 1}`,
-    gameNumber: idx + 1,
-    score1: '',
-    score2: ''
+  while (unscheduled.length > 0) {
+    const usedInRound = new Set();
+    let courtNum = 1;
+
+    for (let i = 0; i < unscheduled.length && courtNum <= courtsCount; ) {
+      const m = unscheduled[i];
+      const allPlayers = [...m.team1, ...m.team2];
+      const hasConflict = allPlayers.some((pid) => usedInRound.has(pid));
+
+      if (!hasConflict) {
+        allPlayers.forEach((pid) => usedInRound.add(pid));
+        scheduled.push({
+          ...m,
+          round: roundNum,
+          court: courtNum,
+        });
+        unscheduled.splice(i, 1);
+        courtNum++;
+      } else {
+        i++;
+      }
+    }
+
+    // Fallback in case edge-case deadlock occurs
+    if (courtNum === 1 && unscheduled.length > 0) {
+      const m = unscheduled.shift();
+      scheduled.push({ ...m, round: roundNum, court: 1 });
+    }
+
+    roundNum++;
+  }
+
+  // Re-number matches cleanly in round order
+  const orderedMatches = scheduled.map((m, idx) => ({
+    ...m,
+    matchNumber: idx + 1,
   }));
-};
-
-/**
- * Evaluates a series of games and returns win counts, winner side ('team1' | 'team2' | null),
- * and cumulative point differentials.
- */
-const evaluateSeries = (games = []) => {
-  let t1Wins = 0;
-  let t2Wins = 0;
-  let t1Points = 0;
-  let t2Points = 0;
-  let completedGames = 0;
-
-  games.forEach(g => {
-    const s1 = parseInt(g.score1, 10);
-    const s2 = parseInt(g.score2, 10);
-    if (g.score1 !== '' && g.score2 !== '' && !isNaN(s1) && !isNaN(s2) && s1 !== s2) {
-      completedGames += 1;
-      t1Points += s1;
-      t2Points += s2;
-      if (s1 > s2) t1Wins += 1;
-      else t2Wins += 1;
-    }
-  });
-
-  const winsNeeded = Math.max(1, Math.ceil((games.length || 1) / 2));
-  let winnerSide = null;
-  if (t1Wins >= winsNeeded && t1Wins > t2Wins) winnerSide = 'team1';
-  else if (t2Wins >= winsNeeded && t2Wins > t1Wins) winnerSide = 'team2';
 
   return {
-    t1Wins,
-    t2Wins,
-    t1Points,
-    t2Points,
-    completedGames,
-    winsNeeded,
-    winnerSide
+    matches: orderedMatches,
+    stats: {
+      totalMatches: orderedMatches.length,
+      totalRounds: roundNum - 1,
+      repeatedPartners: bestResult.repeatedPartners,
+      repeatedOpponents: bestResult.repeatedOpponents,
+    },
   };
-};
+}
 
 export default function App() {
-  const [stage, setStage] = useState('setup'); // 'setup' | 'qualifying' | 'playoffs' | 'championship'
-  const [errorMsg, setErrorMsg] = useState('');
-
-  // Setup configuration state (supports 4 to 32 players, including 14 players / 7 teams)
-  const [totalPlayers, setTotalPlayers] = useState(14);
-  const [matchesPerTeam, setMatchesPerTeam] = useState(3);
-  const [playoffSize, setPlayoffSize] = useState(7);
-  const [playoffRoundsCount, setPlayoffRoundsCount] = useState(3);
-  const [playoffBestOf, setPlayoffBestOf] = useState(1);
-  const [bestOfCount, setBestOfCount] = useState(3);
-
-  // Player Inputs array
-  const [playerInputs, setPlayerInputs] = useState(Array(14).fill(''));
-
-  // Stage 1: Qualifying Teams & Schedule
-  const [teams, setTeams] = useState([]);
-  const [rounds, setRounds] = useState([]);
-  const [activeRoundTab, setActiveRoundTab] = useState(1);
-
-  // Stage 2: Playoffs & Semis State
-  // When playoffSize < 8, `playoffRoundTeams` holds the advancing teams and `playoffRoundMatches` holds randomized rounds.
-  // When playoffSize === 8, `playoffTeams` holds partner-swapped top 8 and `playoffMatches` holds the 4 bracket series.
-  const [playoffRoundTeams, setPlayoffRoundTeams] = useState([]);
-  const [playoffRoundMatches, setPlayoffRoundMatches] = useState([]);
-  const [activePlayoffRoundTab, setActivePlayoffRoundTab] = useState(1);
-
-  const [playoffTeams, setPlayoffTeams] = useState([]);
-  const [playoffMatches, setPlayoffMatches] = useState([]);
-  const [semiMatches, setSemiMatches] = useState([]);
-
-  // Stage 3: Championship State
-  const [championshipTeams, setChampionshipTeams] = useState(null); // { team1, team2 }
-  const [championshipMatches, setChampionshipMatches] = useState([]);
-
-  // --- HELPERS ---
-  const generateRandomScores = (min = 11, max = 21) => {
-    const s1 = Math.floor(Math.random() * (max - min + 1)) + min;
-    let s2 = Math.floor(Math.random() * (max - min + 1)) + min;
-    while (s2 === s1) {
-      s2 = Math.floor(Math.random() * (max - min + 1)) + min;
-    }
-    return [String(s1), String(s2)];
-  };
-
-  /**
-   * Generates a round of pairings for a list of teams (supports even and odd team counts;
-   * if odd, one team receives a rotating bye).
-   */
-  const buildSingleRoundPairings = (roundTeams, roundNumber, idPrefix, oppositionHistory, gamesPerMatch = 1) => {
-    const ordered = [...roundTeams];
-    let byeTeam = null;
-
-    if (ordered.length % 2 === 1) {
-      // Prefer a team that has had fewer byes or hasn't had a bye recently
-      const shuffledForBye = shuffleArray(ordered);
-      byeTeam = shuffledForBye[0];
+  // Ensure clean Vite root container rendering & override Vite's default index.css h1/h2/h3/root styles
+  useEffect(() => {
+    document.documentElement.classList.add('dark');
+    document.body.className = 'bg-slate-950 text-slate-100 antialiased m-0 p-0 block w-full min-h-screen overflow-x-hidden';
+    const rootEl = document.getElementById('root');
+    if (rootEl) {
+      rootEl.style.maxWidth = '100%';
+      rootEl.style.width = '100%';
+      rootEl.style.margin = '0';
+      rootEl.style.padding = '0';
+      rootEl.style.textAlign = 'left';
     }
 
-    const activeTeams = byeTeam
-      ? ordered.filter(t => t.id !== byeTeam.id)
-      : ordered;
-
-    let validPairs = null;
-    let attempts = 0;
-
-    while (!validPairs && attempts < 150) {
-      attempts++;
-      const pool = shuffleArray([...activeTeams]);
-      const pairs = [];
-      const matched = new Set();
-      let failed = false;
-
-      while (pool.length > 0) {
-        const t1 = pool.pop();
-        if (matched.has(t1.id)) continue;
-
-        // First try to find an opponent not yet faced in oppositionHistory
-        let eligible = pool.filter(
-          t2 => !matched.has(t2.id) && !(oppositionHistory[t1.id]?.has(t2.id))
-        );
-
-        // If all remaining opponents were already faced (e.g., high round counts), allow any unmatched team
-        if (eligible.length === 0) {
-          eligible = pool.filter(t2 => !matched.has(t2.id));
+    // Inject lightweight override style so Vite's default index.css rules don't darken headings
+    const styleId = 'picklebol-vite-theme-override';
+    if (!document.getElementById(styleId)) {
+      const styleEl = document.createElement('style');
+      styleEl.id = styleId;
+      styleEl.textContent = `
+        #root h1, #root h2, #root h3, #root h4 {
+          color: #f8fafc !important;
         }
-
-        if (eligible.length === 0) {
-          failed = true;
-          break;
-        }
-
-        const t2 = eligible[Math.floor(Math.random() * eligible.length)];
-        matched.add(t1.id);
-        matched.add(t2.id);
-        pairs.push({ t1, t2 });
-      }
-
-      if (!failed && pairs.length === Math.floor(activeTeams.length / 2)) {
-        validPairs = pairs;
-      }
+      `;
+      document.head.appendChild(styleEl);
     }
+  }, []);
 
-    if (!validPairs) {
-      return null;
-    }
+  // Navigation & Setup State
+  const [activeTab, setActiveTab] = useState('setup'); // 'setup' | 'elimination' | 'semifinals' | 'championship'
+  const [playerCount, setPlayerCount] = useState(12);
+  const [gamesPerPlayer, setGamesPerPlayer] = useState(4);
+  const [courtsCount, setCourtsCount] = useState(3);
+  const [bulkInputOpen, setBulkInputOpen] = useState(false);
+  const [bulkText, setBulkText] = useState('');
 
-    const matches = validPairs.map((pair, idx) => {
-      if (oppositionHistory[pair.t1.id]) oppositionHistory[pair.t1.id].add(pair.t2.id);
-      if (oppositionHistory[pair.t2.id]) oppositionHistory[pair.t2.id].add(pair.t1.id);
-
-      return {
-        id: `${idPrefix}-R${roundNumber}-M${idx + 1}`,
-        round: roundNumber,
-        team1Id: pair.t1.id,
-        team2Id: pair.t2.id,
-        games: createSeriesGames(`${idPrefix}-R${roundNumber}-M${idx + 1}`, gamesPerMatch),
-        // Keep legacy score1/score2 fields in sync for single-game convenience if needed
-        score1: '',
-        score2: ''
-      };
-    });
-
-    return {
-      roundNumber,
-      byeTeamId: byeTeam ? byeTeam.id : null,
-      matches
-    };
-  };
-
-  /**
-   * Builds a cumulative Set of normalized pair keys from historical stages
-   * so partner swaps avoid repeating earlier duos whenever possible.
-   */
-  const buildPastPartnershipsSet = ({
-    includeQualifying = true,
-    includePlayoffs = false,
-    includeSemis = false
-  } = {}) => {
-    const history = new Set();
-
-    if (includeQualifying) {
-      teams.forEach(t => {
-        if (t?.playerA && t?.playerB) {
-          history.add(getPairKey(t.playerA, t.playerB));
-        }
-      });
-    }
-
-    if (includePlayoffs) {
-      playoffTeams.forEach(t => {
-        if (t?.playerA && t?.playerB) {
-          history.add(getPairKey(t.playerA, t.playerB));
-        }
-      });
-      playoffRoundTeams.forEach(t => {
-        if (t?.playerA && t?.playerB) {
-          history.add(getPairKey(t.playerA, t.playerB));
-        }
-      });
-    }
-
-    if (includeSemis) {
-      semiMatches.forEach(sm => {
-        if (sm?.team1?.playerA && sm?.team1?.playerB) {
-          history.add(getPairKey(sm.team1.playerA, sm.team1.playerB));
-        }
-        if (sm?.team2?.playerA && sm?.team2?.playerB) {
-          history.add(getPairKey(sm.team2.playerA, sm.team2.playerB));
-        }
-      });
-    }
-
-    return history;
-  };
-
-  /**
-   * Resolves a single adjacent pair (t1, t2) while avoiding any partnership already in `pastPartnershipsSet`.
-   */
-  const resolveAdjacentPair = (t1, t2, pastPartnershipsSet) => {
-    const stdP1 = [t1.playerA, t2.playerB];
-    const stdP2 = [t2.playerA, t1.playerB];
-    const stdHasRepeat =
-      pastPartnershipsSet.has(getPairKey(stdP1[0], stdP1[1])) ||
-      pastPartnershipsSet.has(getPairKey(stdP2[0], stdP2[1]));
-
-    if (!stdHasRepeat) {
-      return {
-        pair1: stdP1,
-        pair2: stdP2,
-        isAlternateSwap: false,
-        swapNote: null,
-        repeatCount: 0
-      };
-    }
-
-    const altP1 = [t1.playerA, t2.playerA];
-    const altP2 = [t1.playerB, t2.playerB];
-    const altRepeatCount =
-      (pastPartnershipsSet.has(getPairKey(altP1[0], altP1[1])) ? 1 : 0) +
-      (pastPartnershipsSet.has(getPairKey(altP2[0], altP2[1])) ? 1 : 0);
-
-    if (altRepeatCount === 0) {
-      return {
-        pair1: altP1,
-        pair2: altP2,
-        isAlternateSwap: true,
-        swapNote: '',
-        repeatCount: 0
-      };
-    }
-
-    const stdRepeatCount =
-      (pastPartnershipsSet.has(getPairKey(stdP1[0], stdP1[1])) ? 1 : 0) +
-      (pastPartnershipsSet.has(getPairKey(stdP2[0], stdP2[1])) ? 1 : 0);
-
-    if (altRepeatCount < stdRepeatCount) {
-      return {
-        pair1: altP1,
-        pair2: altP2,
-        isAlternateSwap: true,
-        swapNote: '',
-        repeatCount: altRepeatCount
-      };
-    }
-
-    return {
-      pair1: stdP1,
-      pair2: stdP2,
-      isAlternateSwap: false,
-      swapNote: null,
-      repeatCount: stdRepeatCount
-    };
-  };
-
-  /**
-   * Swaps partners for adjacent ranked teams while checking `pastPartnershipsSet`.
-   */
-  const swapAdjacentRankPartners = (rankedList, idPrefix = 'PT', pastPartnershipsSet = new Set()) => {
-    const swapped = [];
-    let i = 0;
-
-    while (i < rankedList.length) {
-      const t1 = rankedList[i];
-      const t2 = rankedList[i + 1];
-
-      if (t1 && t2) {
-        const directResult = resolveAdjacentPair(t1, t2, pastPartnershipsSet);
-
-        const t3 = rankedList[i + 2];
-        const t4 = rankedList[i + 3];
-        if (directResult.repeatCount > 0 && t3 && t4) {
-          const blockTeams = [t1, t2, t3, t4];
-          const players = blockTeams.flatMap((t, idx) => [
-            { name: t.playerA, teamIdx: idx },
-            { name: t.playerB, teamIdx: idx }
-          ]);
-
-          const blockPatterns = [
-            [[0, 4], [1, 5], [2, 6], [3, 7]],
-            [[0, 5], [1, 4], [2, 7], [3, 6]],
-            [[0, 6], [1, 7], [2, 4], [3, 5]],
-            [[0, 7], [1, 6], [2, 5], [3, 4]]
-          ];
-
-          let bestBlockChoice = null;
-          for (const pattern of blockPatterns) {
-            const hasRepeat = pattern.some(([pIdxA, pIdxB]) =>
-              pastPartnershipsSet.has(getPairKey(players[pIdxA].name, players[pIdxB].name))
-            );
-            if (!hasRepeat) {
-              bestBlockChoice = pattern.map(([pIdxA, pIdxB]) => [
-                players[pIdxA].name,
-                players[pIdxB].name
-              ]);
-              break;
-            }
-          }
-
-          if (bestBlockChoice) {
-            bestBlockChoice.forEach((pair, offset) => {
-              const rankNum = i + offset + 1;
-              swapped.push({
-                id: `${idPrefix}-${rankNum}`,
-                seedRank: rankNum,
-                name: `Seed #${rankNum}`,
-                playerA: pair[0],
-                playerB: pair[1],
-                isAlternateSwap: true,
-                swapNote: 'Adjacent Block Swap • Repeat Avoided'
-              });
-            });
-            i += 4;
-            continue;
-          }
-        }
-
-        const rank1 = i + 1;
-        const rank2 = i + 2;
-
-        swapped.push({
-          id: `${idPrefix}-${rank1}`,
-          seedRank: rank1,
-          name: `Seed #${rank1}`,
-          playerA: directResult.pair1[0],
-          playerB: directResult.pair1[1],
-          isAlternateSwap: directResult.isAlternateSwap,
-          swapNote: directResult.swapNote
-        });
-        swapped.push({
-          id: `${idPrefix}-${rank2}`,
-          seedRank: rank2,
-          name: `Seed #${rank2}`,
-          playerA: directResult.pair2[0],
-          playerB: directResult.pair2[1],
-          isAlternateSwap: directResult.isAlternateSwap,
-          swapNote: directResult.swapNote
-        });
-        i += 2;
-      } else if (t1) {
-        const rank1 = i + 1;
-        swapped.push({
-          id: `${idPrefix}-${rank1}`,
-          seedRank: rank1,
-          name: `Seed #${rank1}`,
-          playerA: t1.playerA,
-          playerB: t1.playerB,
-          isAlternateSwap: false,
-          swapNote: null
-        });
-        i += 1;
-      }
-    }
-
-    return swapped;
-  };
-
-  // --- HANDLERS: Setup Configuration ---
-  const handlePlayerCountChange = (newCount) => {
-    if (newCount < 4 || newCount > 32 || newCount % 2 !== 0) return;
-    setTotalPlayers(newCount);
-
-    setPlayerInputs(prev => {
-      if (newCount > prev.length) {
-        return [...prev, ...Array(newCount - prev.length).fill('')];
-      }
-      return prev.slice(0, newCount);
-    });
-
-    const nextNumTeams = newCount / 2;
-    const nextMaxQualifying = getMaxQualifyingGamesPerTeam(nextNumTeams);
-    if (matchesPerTeam > nextMaxQualifying) {
-      setMatchesPerTeam(nextMaxQualifying);
-    }
-
-    const allowedSizes = getValidPlayoffSizes(nextNumTeams);
-    const defaultSize = getDefaultPlayoffSize(nextNumTeams);
-    const chosenSize = allowedSizes.includes(playoffSize) ? playoffSize : defaultSize;
-    const finalSize = nextNumTeams === 7 ? 7 : chosenSize;
-    setPlayoffSize(finalSize);
-    if (finalSize === 8) {
-      setPlayoffRoundsCount(1);
-    }
-    setErrorMsg('');
-  };
-
-  const handlePlayerChange = (index, value) => {
-    const updated = [...playerInputs];
-    updated[index] = value;
-    setPlayerInputs(updated);
-    if (errorMsg) setErrorMsg('');
-  };
-
-  const handleAutoFill = () => {
-    setPlayerInputs(Array(totalPlayers).fill('').map((_, i) => SAMPLE_NAMES[i % SAMPLE_NAMES.length]));
-    setErrorMsg('');
-  };
-
-  const handleClearInputs = () => {
-    setPlayerInputs(Array(totalPlayers).fill(''));
-    setErrorMsg('');
-  };
-
-  // --- START QUALIFYING ---
-  const startTournament = () => {
-    const cleaned = playerInputs.map((p, idx) => p.trim() || `Player ${String(idx + 1).padStart(2, '0')}`);
-    const uniqueCheck = new Set(cleaned.map(n => n.toLowerCase()));
-    if (uniqueCheck.size !== totalPlayers) {
-      setErrorMsg(`Please ensure all ${totalPlayers} player names are unique.`);
-      return;
-    }
-
-    const numTeams = totalPlayers / 2;
-    if (numTeams < 2) {
-      setErrorMsg('At least 4 players (2 teams) are required to start.');
-      return;
-    }
-
-    const maxAllowedGames = getMaxQualifyingGamesPerTeam(numTeams);
-    if (matchesPerTeam < 1 || matchesPerTeam > maxAllowedGames) {
-      setErrorMsg(`Qualifying games per team must be between 1 and ${maxAllowedGames} for ${numTeams} teams.`);
-      return;
-    }
-
-    const shuffled = shuffleArray(cleaned);
-    const createdTeams = [];
-    for (let i = 0; i < totalPlayers; i += 2) {
-      const num = i / 2 + 1;
-      createdTeams.push({
-        id: `T${num}`,
-        name: `Team ${String(num).padStart(2, '0')}`,
-        playerA: shuffled[i],
-        playerB: shuffled[i + 1]
-      });
-    }
-
-    const generatedRounds = buildQualifyingSchedule(createdTeams, matchesPerTeam);
-
-    if (!generatedRounds) {
-      setErrorMsg('Could not generate a qualifying schedule. Please try again.');
-      return;
-    }
-
-    setTeams(createdTeams);
-    setRounds(generatedRounds);
-    setActiveRoundTab(1);
-    setPlayoffRoundTeams([]);
-    setPlayoffRoundMatches([]);
-    setPlayoffTeams([]);
-    setPlayoffMatches([]);
-    setSemiMatches([]);
-    setChampionshipTeams(null);
-    setChampionshipMatches([]);
-    setErrorMsg('');
-    setStage('qualifying');
-  };
-
-  const teamMap = useMemo(() => {
-    const map = {};
-    teams.forEach(t => { map[t.id] = t; });
-    return map;
-  }, [teams]);
-
-  const ladderStandings = useMemo(() => {
-    if (teams.length === 0) return [];
-    const stats = {};
-    teams.forEach(t => {
-      stats[t.id] = { ...t, played: 0, wins: 0, losses: 0, pf: 0, pa: 0, diff: 0 };
-    });
-
-    rounds.forEach(roundObj => {
-      (roundObj.matches || []).forEach(m => {
-        const s1 = parseInt(m.score1, 10);
-        const s2 = parseInt(m.score2, 10);
-        if (m.score1 !== '' && m.score2 !== '' && !isNaN(s1) && !isNaN(s2) && s1 !== s2) {
-          const st1 = stats[m.team1Id];
-          const st2 = stats[m.team2Id];
-          if (st1 && st2) {
-            st1.played += 1;
-            st2.played += 1;
-            st1.pf += s1;
-            st1.pa += s2;
-            st2.pf += s2;
-            st2.pa += s1;
-            if (s1 > s2) {
-              st1.wins += 1;
-              st2.losses += 1;
-            } else {
-              st2.wins += 1;
-              st1.losses += 1;
-            }
-          }
-        }
-      });
-    });
-
-    return Object.values(stats)
-      .map(s => ({ ...s, diff: s.pf - s.pa }))
-      .sort((a, b) => {
-        if (b.wins !== a.wins) return b.wins - a.wins;
-        if (b.diff !== a.diff) return b.diff - a.diff;
-        return b.pf - a.pf;
-      });
-  }, [teams, rounds]);
-
-  const totalQualifyingMatchesCount = useMemo(
-    () => rounds.reduce((acc, r) => acc + (r.matches ? r.matches.length : 0), 0),
-    [rounds]
+  // Players list
+  const [players, setPlayers] = useState(() =>
+    Array.from({ length: 12 }, (_, i) => ({
+      id: `p-${i + 1}`,
+      name: SAMPLE_NAMES[i] || `Player ${i + 1}`,
+    }))
   );
 
-  const completedQualifyingMatches = useMemo(() => {
-    let count = 0;
-    rounds.forEach(r => (r.matches || []).forEach(m => {
-      const s1 = parseInt(m.score1, 10);
-      const s2 = parseInt(m.score2, 10);
-      if (m.score1 !== '' && m.score2 !== '' && !isNaN(s1) && !isNaN(s2) && s1 !== s2) {
-        count++;
+  // Tournament Matches & Stats State
+  const [elimMatches, setElimMatches] = useState([]);
+  const [scheduleStats, setScheduleStats] = useState(null);
+  const [generationError, setGenerationError] = useState('');
+  const [copiedSummary, setCopiedSummary] = useState(false);
+
+  // Semifinals & Championship State
+  const [semifinalLockedSeeds, setSemifinalLockedSeeds] = useState(null);
+  const [sfScores, setSfScores] = useState({
+    g1: { score1: '', score2: '' },
+    g2: { score1: '', score2: '' },
+  });
+  const [champScore, setChampScore] = useState({ score1: '', score2: '' });
+
+  // Sync player array when playerCount changes
+  const handlePlayerCountChange = (newCount) => {
+    const clamped = Math.max(8, Math.min(32, Number(newCount) || 8));
+    setPlayerCount(clamped);
+    setPlayers((prev) => {
+      if (clamped > prev.length) {
+        const additions = Array.from({ length: clamped - prev.length }, (_, idx) => {
+          const totalIdx = prev.length + idx;
+          return {
+            id: `p-${totalIdx + 1}-${Date.now()}`,
+            name: SAMPLE_NAMES[totalIdx] || `Player ${totalIdx + 1}`,
+          };
+        });
+        return [...prev, ...additions];
       }
-    }));
-    return count;
-  }, [rounds]);
-
-  const handleQualifyingScoreChange = (roundIdx, matchIdx, field, val) => {
-    if (val !== '' && !/^\d+$/.test(val)) return;
-    setRounds(prev => {
-      const copy = prev.map(r => ({
-        ...r,
-        matches: (r.matches || []).map(m => ({ ...m }))
-      }));
-      copy[roundIdx].matches[matchIdx][field] = val;
-      return copy;
+      return prev.slice(0, clamped);
     });
-    setErrorMsg('');
   };
 
-  const simulateSingleRound = (roundIdx) => {
-    setRounds(prev => {
-      const copy = prev.map(r => ({
-        ...r,
-        matches: (r.matches || []).map(m => ({ ...m }))
-      }));
-      copy[roundIdx].matches = copy[roundIdx].matches.map(m => {
-        const [s1, s2] = generateRandomScores(10, 21);
-        return { ...m, score1: s1, score2: s2 };
-      });
-      return copy;
-    });
-    setErrorMsg('');
+  // Update individual player name
+  const handlePlayerNameChange = (id, newName) => {
+    setPlayers((prev) =>
+      prev.map((p) => (p.id === id ? { ...p, name: newName } : p))
+    );
   };
 
-  const simulateAllQualifying = () => {
-    setRounds(prev =>
-      prev.map(roundObj => ({
-        ...roundObj,
-        matches: (roundObj.matches || []).map(m => {
-          const s1 = parseInt(m.score1, 10);
-          const s2 = parseInt(m.score2, 10);
-          if (m.score1 !== '' && m.score2 !== '' && !isNaN(s1) && !isNaN(s2) && s1 !== s2) {
-            return m;
-          }
-          const [ns1, ns2] = generateRandomScores(10, 21);
-          return { ...m, score1: ns1, score2: ns2 };
-        })
+  // Fill with realistic sample names
+  const handleFillSampleNames = () => {
+    setPlayers((prev) =>
+      prev.map((p, idx) => ({
+        ...p,
+        name: SAMPLE_NAMES[idx % SAMPLE_NAMES.length],
       }))
     );
-    setErrorMsg('');
   };
 
-  // --- RANDOMIZED PLAYOFF ROUNDS (< 8 TEAMS, INCLUDING 14 PLAYERS / 7 TEAMS) ---
-  const buildRandomizedPlayoffRounds = (advancingTeams, numRounds, gamesPerPair) => {
-    const generated = [];
-    const oppHistory = {};
-    advancingTeams.forEach(t => { oppHistory[t.id] = new Set(); });
-
-    for (let r = 1; r <= numRounds; r++) {
-      const roundObj = buildSingleRoundPairings(advancingTeams, r, 'PR', oppHistory, gamesPerPair);
-      if (!roundObj) return null;
-      generated.push(roundObj);
-    }
-    return generated;
-  };
-
-  // --- STAGE 2: PLAYOFFS ---
-  const proceedToPlayoffs = () => {
-    if (completedQualifyingMatches < totalQualifyingMatchesCount) {
-      setErrorMsg(`Complete all ${totalQualifyingMatchesCount} qualifying matches first (${completedQualifyingMatches}/${totalQualifyingMatchesCount}).`);
+  // Apply bulk pasted names
+  const handleApplyBulkNames = () => {
+    const lines = bulkText
+      .split(/\r?\n|,/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (lines.length < 8) {
+      setGenerationError('Please enter at least 8 player names (separated by new lines or commas).');
       return;
     }
-
-    const effectivePlayoffSize = Math.min(playoffSize, ladderStandings.length);
-    const advancing = ladderStandings.slice(0, effectivePlayoffSize).map((t, idx) => ({
-      ...t,
-      qualRank: idx + 1
-    }));
-
-    setSemiMatches([]);
-    setChampionshipTeams(null);
-    setChampionshipMatches([]);
-
-    if (effectivePlayoffSize < 8) {
-      const qualifyingHistory = buildPastPartnershipsSet({ includeQualifying: true });
-      const swappedAdvancing = swapAdjacentRankPartners(advancing, 'PR', qualifyingHistory);
-      const roundsBuilt = buildRandomizedPlayoffRounds(swappedAdvancing, playoffRoundsCount, playoffBestOf);
-      if (!roundsBuilt) {
-        setErrorMsg('Could not generate randomized playoff rounds. Please try again.');
-        return;
-      }
-      setPlayoffRoundTeams(swappedAdvancing);
-      setPlayoffRoundMatches(roundsBuilt);
-      setActivePlayoffRoundTab(1);
-      setPlayoffTeams([]);
-      setPlayoffMatches([]);
-    } else {
-      const qualifyingHistory = buildPastPartnershipsSet({ includeQualifying: true });
-      const swapped8 = swapAdjacentRankPartners(advancing.slice(0, 8), 'PO', qualifyingHistory);
-
-      const initialPlayoffMatches = [
-        { id: 'PM-1', label: 'Match 1: Rank 1 vs Rank 8', team1Id: swapped8[0].id, team2Id: swapped8[7].id, games: createSeriesGames('PM-1', playoffBestOf), score1: '', score2: '' },
-        { id: 'PM-2', label: 'Match 2: Rank 4 vs Rank 5', team1Id: swapped8[3].id, team2Id: swapped8[4].id, games: createSeriesGames('PM-2', playoffBestOf), score1: '', score2: '' },
-        { id: 'PM-3', label: 'Match 3: Rank 2 vs Rank 7', team1Id: swapped8[1].id, team2Id: swapped8[6].id, games: createSeriesGames('PM-3', playoffBestOf), score1: '', score2: '' },
-        { id: 'PM-4', label: 'Match 4: Rank 3 vs Rank 6', team1Id: swapped8[2].id, team2Id: swapped8[5].id, games: createSeriesGames('PM-4', playoffBestOf), score1: '', score2: '' }
-      ];
-
-      setPlayoffTeams(swapped8);
-      setPlayoffMatches(initialPlayoffMatches);
-      setPlayoffRoundTeams([]);
-      setPlayoffRoundMatches([]);
-    }
-
-    setErrorMsg('');
-    setStage('playoffs');
-  };
-
-  const randomizeSinglePlayoffRound = (roundIdx) => {
-    if (playoffRoundTeams.length === 0) return;
-    const oppHistory = {};
-    playoffRoundTeams.forEach(t => { oppHistory[t.id] = new Set(); });
-
-    playoffRoundMatches.forEach((rObj, idx) => {
-      if (idx !== roundIdx) {
-        (rObj.matches || []).forEach(m => {
-          oppHistory[m.team1Id]?.add(m.team2Id);
-          oppHistory[m.team2Id]?.add(m.team1Id);
-        });
-      }
-    });
-
-    const rebuilt = buildSingleRoundPairings(
-      playoffRoundTeams,
-      roundIdx + 1,
-      'PR',
-      oppHistory,
-      playoffBestOf
-    );
-    if (!rebuilt) return;
-
-    setPlayoffRoundMatches(prev => prev.map((item, idx) => (idx === roundIdx ? rebuilt : item)));
-    setSemiMatches([]);
-    setChampionshipTeams(null);
-    setChampionshipMatches([]);
-    setErrorMsg('');
-  };
-
-  const randomizeAllPlayoffRounds = () => {
-    if (playoffRoundTeams.length === 0) return;
-    const rebuiltAll = buildRandomizedPlayoffRounds(
-      playoffRoundTeams,
-      playoffRoundMatches.length || playoffRoundsCount,
-      playoffBestOf
-    );
-    if (!rebuiltAll) return;
-    setPlayoffRoundMatches(rebuiltAll);
-    setSemiMatches([]);
-    setChampionshipTeams(null);
-    setChampionshipMatches([]);
-    setErrorMsg('');
-  };
-
-  const handlePlayoffRoundGameScore = (roundIdx, matchIdx, gameIdx, field, val) => {
-    if (val !== '' && !/^\d+$/.test(val)) return;
-    setPlayoffRoundMatches(prev => {
-      const copy = prev.map(r => ({
-        ...r,
-        matches: (r.matches || []).map(m => ({
-          ...m,
-          games: (m.games || []).map(g => ({ ...g }))
-        }))
-      }));
-      const targetMatch = copy[roundIdx].matches[matchIdx];
-      targetMatch.games[gameIdx][field] = val;
-      if (gameIdx === 0) {
-        targetMatch[field] = val;
-      }
-      return copy;
-    });
-    setSemiMatches([]);
-    setChampionshipTeams(null);
-    setChampionshipMatches([]);
-    setErrorMsg('');
-  };
-
-  const simulateSinglePlayoffRound = (roundIdx) => {
-    setPlayoffRoundMatches(prev => {
-      const copy = prev.map(r => ({
-        ...r,
-        matches: (r.matches || []).map(m => ({
-          ...m,
-          games: (m.games || []).map(g => ({ ...g }))
-        }))
-      }));
-
-      copy[roundIdx].matches = copy[roundIdx].matches.map(m => {
-        const bestOf = m.games?.length || playoffBestOf;
-        const winsNeeded = Math.ceil(bestOf / 2);
-        let w1 = 0;
-        let w2 = 0;
-        const nextGames = (m.games || createSeriesGames(m.id, bestOf)).map(g => {
-          if (w1 >= winsNeeded || w2 >= winsNeeded) {
-            return { ...g, score1: '', score2: '' };
-          }
-          const [s1, s2] = generateRandomScores(11, 21);
-          if (parseInt(s1, 10) > parseInt(s2, 10)) w1 += 1;
-          else w2 += 1;
-          return { ...g, score1: s1, score2: s2 };
-        });
-        return {
-          ...m,
-          games: nextGames,
-          score1: nextGames[0]?.score1 ?? '',
-          score2: nextGames[0]?.score2 ?? ''
-        };
-      });
-
-      return copy;
-    });
-    setSemiMatches([]);
-    setChampionshipTeams(null);
-    setChampionshipMatches([]);
-    setErrorMsg('');
-  };
-
-  const simulateAllPlayoffRounds = () => {
-    setPlayoffRoundMatches(prev =>
-      prev.map(rObj => ({
-        ...rObj,
-        matches: (rObj.matches || []).map(m => {
-          const bestOf = m.games?.length || playoffBestOf;
-          const winsNeeded = Math.ceil(bestOf / 2);
-          let w1 = 0;
-          let w2 = 0;
-          const nextGames = (m.games || createSeriesGames(m.id, bestOf)).map(g => {
-            if (w1 >= winsNeeded || w2 >= winsNeeded) {
-              return { ...g, score1: '', score2: '' };
-            }
-            const [s1, s2] = generateRandomScores(11, 21);
-            if (parseInt(s1, 10) > parseInt(s2, 10)) w1 += 1;
-            else w2 += 1;
-            return { ...g, score1: s1, score2: s2 };
-          });
-          return {
-            ...m,
-            games: nextGames,
-            score1: nextGames[0]?.score1 ?? '',
-            score2: nextGames[0]?.score2 ?? ''
-          };
-        })
+    const capped = lines.slice(0, 32);
+    setPlayerCount(capped.length);
+    setPlayers(
+      capped.map((name, i) => ({
+        id: `p-${i + 1}-${Date.now()}`,
+        name,
       }))
     );
-    setSemiMatches([]);
-    setChampionshipTeams(null);
-    setChampionshipMatches([]);
-    setErrorMsg('');
+    setBulkInputOpen(false);
+    setGenerationError('');
   };
 
-  const playoffRoundTeamMap = useMemo(() => {
-    const map = {};
-    playoffRoundTeams.forEach(t => { map[t.id] = t; });
-    return map;
-  }, [playoffRoundTeams]);
+  // Divisibility validation for Elimination Round: (N * G) % 4 === 0
+  const totalSlots = playerCount * gamesPerPlayer;
+  const isCombinationValid = playerCount >= 8 && totalSlots % 4 === 0;
+  const totalScheduledMatches = isCombinationValid ? totalSlots / 4 : null;
+  const estimatedRounds =
+    totalScheduledMatches && courtsCount > 0
+      ? Math.ceil(totalScheduledMatches / Math.floor(playerCount / 4))
+      : null;
 
-  const playoffRoundStandings = useMemo(() => {
-    if (playoffRoundTeams.length === 0) return [];
+  // Combinatorial feasibility check for unique partners & unique opponents per player:
+  // Each player has (N - 1) potential partners and (N - 1) potential opponents per game (2 opponents per game).
+  const uniquePartnerFeasible = gamesPerPlayer <= playerCount - 1;
+  const uniqueOpponentFeasible = gamesPerPlayer * 2 <= playerCount - 1;
+
+  // Suggest valid gamesPerPlayer options for current playerCount
+  const validGamesSuggestions = useMemo(() => {
+    const options = [];
+    for (let g = 2; g <= 12; g++) {
+      if ((playerCount * g) % 4 === 0 && g < playerCount) {
+        options.push(g);
+      }
+    }
+    return options;
+  }, [playerCount]);
+
+  // Quick tournament presets (Players, Games, Courts)
+  const tournamentPresets = [
+    { label: '8P • 4G • 2C', players: 8, games: 4, courts: 2 },
+    { label: '12P • 4G • 3C', players: 12, games: 4, courts: 3 },
+    { label: '16P • 3G • 4C', players: 16, games: 3, courts: 4 },
+    { label: '20P • 4G • 4C', players: 20, games: 4, courts: 4 },
+  ];
+
+  const handleApplyPreset = (preset) => {
+    handlePlayerCountChange(preset.players);
+    setGamesPerPlayer(preset.games);
+    setCourtsCount(preset.courts);
+    setGenerationError('');
+  };
+
+  // Update elimination match score
+  const handleElimScoreChange = (matchId, teamKey, val) => {
+    const sanitized = val === '' ? '' : Math.max(0, Math.min(99, parseInt(val, 10) || 0));
+    setElimMatches((prev) =>
+      prev.map((m) => (m.id === matchId ? { ...m, [teamKey]: sanitized } : m))
+    );
+  };
+
+  // Auto-fill realistic random scores for Elimination matches
+  const handleSimulateElimScores = () => {
+    setElimMatches((prev) =>
+      prev.map((m) => {
+        // Generate realistic 21-point rally or 15-point doubles scores
+        const winnerScore = 21;
+        const loserScore = Math.floor(Math.random() * 13) + 7; // 7 to 19
+        const team1Wins = Math.random() > 0.5;
+        return {
+          ...m,
+          score1: team1Wins ? winnerScore : loserScore,
+          score2: team1Wins ? loserScore : winnerScore,
+        };
+      })
+    );
+  };
+
+  // Clear all elimination scores
+  const handleClearElimScores = () => {
+    setElimMatches((prev) => prev.map((m) => ({ ...m, score1: '', score2: '' })));
+    setSemifinalLockedSeeds(null);
+    setSfScores({ g1: { score1: '', score2: '' }, g2: { score1: '', score2: '' } });
+    setChampScore({ score1: '', score2: '' });
+  };
+
+  // Generate elimination schedule from setup parameters
+  const handleGenerateSchedule = () => {
+    setGenerationError('');
+    try {
+      const result = generateEliminationSchedule(players, gamesPerPlayer, courtsCount);
+      setElimMatches(result.matches);
+      setScheduleStats(result.stats);
+      setSemifinalLockedSeeds(null);
+      setSfScores({ g1: { score1: '', score2: '' }, g2: { score1: '', score2: '' } });
+      setChampScore({ score1: '', score2: '' });
+      setActiveTab('elimination');
+    } catch (err) {
+      setGenerationError(err?.message || 'Unable to generate schedule with current settings.');
+    }
+  };
+
+  // Real-Time Individual Leaderboard Calculation
+  const standings = useMemo(() => {
     const stats = {};
-    playoffRoundTeams.forEach(t => {
-      stats[t.id] = {
-        ...t,
+    players.forEach((p) => {
+      stats[p.id] = {
+        id: p.id,
+        name: p.name,
         played: 0,
-        seriesWins: 0,
-        seriesLosses: 0,
-        gameWins: 0,
+        wins: 0,
+        losses: 0,
         pf: 0,
         pa: 0,
-        diff: 0
+        diff: 0,
+        winPct: 0,
       };
     });
 
-    playoffRoundMatches.forEach(rObj => {
-      (rObj.matches || []).forEach(m => {
-        const evalRes = evaluateSeries(m.games);
-        const st1 = stats[m.team1Id];
-        const st2 = stats[m.team2Id];
-        if (!st1 || !st2) return;
+    elimMatches.forEach((m) => {
+      const s1 = m.score1 === '' ? null : Number(m.score1);
+      const s2 = m.score2 === '' ? null : Number(m.score2);
+      if (s1 === null || s2 === null || s1 === s2) return;
 
-        st1.pf += evalRes.t1Points;
-        st1.pa += evalRes.t2Points;
-        st2.pf += evalRes.t2Points;
-        st2.pa += evalRes.t1Points;
-        st1.gameWins += evalRes.t1Wins;
-        st2.gameWins += evalRes.t2Wins;
+      const t1Won = s1 > s2;
+      m.team1.forEach((pid) => {
+        if (!stats[pid]) return;
+        stats[pid].played += 1;
+        stats[pid].pf += s1;
+        stats[pid].pa += s2;
+        if (t1Won) stats[pid].wins += 1;
+        else stats[pid].losses += 1;
+      });
 
-        if (evalRes.winnerSide === 'team1') {
-          st1.played += 1;
-          st2.played += 1;
-          st1.seriesWins += 1;
-          st2.seriesLosses += 1;
-        } else if (evalRes.winnerSide === 'team2') {
-          st1.played += 1;
-          st2.played += 1;
-          st2.seriesWins += 1;
-          st1.seriesLosses += 1;
-        }
+      m.team2.forEach((pid) => {
+        if (!stats[pid]) return;
+        stats[pid].played += 1;
+        stats[pid].pf += s2;
+        stats[pid].pa += s1;
+        if (!t1Won) stats[pid].wins += 1;
+        else stats[pid].losses += 1;
       });
     });
 
-    return Object.values(stats)
-      .map(s => ({ ...s, diff: s.pf - s.pa }))
-      .sort((a, b) => {
-        if (b.seriesWins !== a.seriesWins) return b.seriesWins - a.seriesWins;
-        if (b.diff !== a.diff) return b.diff - a.diff;
-        if (b.gameWins !== a.gameWins) return b.gameWins - a.gameWins;
-        return a.qualRank - b.qualRank;
-      });
-  }, [playoffRoundTeams, playoffRoundMatches]);
+    const list = Object.values(stats).map((row) => ({
+      ...row,
+      diff: row.pf - row.pa,
+      winPct: row.played > 0 ? Math.round((row.wins / row.played) * 100) : 0,
+    }));
 
-  // 8-team bracket helpers
-  const playoffTeamMap = useMemo(() => {
+    // Tie-breaker: Wins -> Point Differential (+/-) -> Points For (PF) -> Name
+    list.sort((a, b) => {
+      if (b.wins !== a.wins) return b.wins - a.wins;
+      if (b.diff !== a.diff) return b.diff - a.diff;
+      if (b.pf !== a.pf) return b.pf - a.pf;
+      return a.name.localeCompare(b.name);
+    });
+
+    return list.map((row, index) => ({
+      ...row,
+      rank: index + 1,
+    }));
+  }, [players, elimMatches]);
+
+  // Match completion metrics
+  const completedElimCount = useMemo(
+    () =>
+      elimMatches.filter(
+        (m) => m.score1 !== '' && m.score2 !== '' && Number(m.score1) !== Number(m.score2)
+      ).length,
+    [elimMatches]
+  );
+
+  // Fast lookup map for player names by ID
+  const playerMap = useMemo(() => {
     const map = {};
-    playoffTeams.forEach(t => { map[t.id] = t; });
+    players.forEach((p) => {
+      map[p.id] = p;
+    });
     return map;
-  }, [playoffTeams]);
+  }, [players]);
 
-  const handlePlayoffGameScoreChange = (matchIdx, gameIdx, field, val) => {
-    if (val !== '' && !/^\d+$/.test(val)) return;
-    setPlayoffMatches(prev => {
-      const copy = prev.map(m => ({
-        ...m,
-        games: (m.games || []).map(g => ({ ...g }))
+  // Active Top 8 seeds (either locked when advancing or live preview from standings)
+  const activeTop8 = useMemo(() => {
+    if (semifinalLockedSeeds && semifinalLockedSeeds.length === 8) {
+      return semifinalLockedSeeds.map((seedItem) => ({
+        ...seedItem,
+        name: playerMap[seedItem.id]?.name || seedItem.name,
       }));
-      copy[matchIdx].games[gameIdx][field] = val;
-      if (gameIdx === 0) copy[matchIdx][field] = val;
-      return copy;
-    });
-    setSemiMatches([]);
-    setChampionshipTeams(null);
-    setChampionshipMatches([]);
-    setErrorMsg('');
+    }
+    return standings.slice(0, 8);
+  }, [semifinalLockedSeeds, standings, playerMap]);
+
+  // Lock Top 8 seeds and jump to Semifinals
+  const handleAdvanceToSemifinals = () => {
+    const top8Snapshot = standings.slice(0, 8).map((p) => ({
+      id: p.id,
+      name: p.name,
+      rank: p.rank,
+      wins: p.wins,
+      losses: p.losses,
+      diff: p.diff,
+    }));
+    setSemifinalLockedSeeds(top8Snapshot);
+    setActiveTab('semifinals');
   };
 
-  const simulateAllPlayoffSeries = () => {
-    setPlayoffMatches(prev =>
-      prev.map(m => {
-        const bestOf = m.games?.length || playoffBestOf;
-        const winsNeeded = Math.ceil(bestOf / 2);
-        let w1 = 0;
-        let w2 = 0;
-        const nextGames = (m.games || createSeriesGames(m.id, bestOf)).map(g => {
-          if (w1 >= winsNeeded || w2 >= winsNeeded) {
-            return { ...g, score1: '', score2: '' };
-          }
-          const [s1, s2] = generateRandomScores(11, 21);
-          if (parseInt(s1, 10) > parseInt(s2, 10)) w1 += 1;
-          else w2 += 1;
-          return { ...g, score1: s1, score2: s2 };
-        });
-        return {
-          ...m,
-          games: nextGames,
-          score1: nextGames[0]?.score1 ?? '',
-          score2: nextGames[0]?.score2 ?? ''
-        };
-      })
-    );
-    setSemiMatches([]);
-    setChampionshipTeams(null);
-    setChampionshipMatches([]);
-    setErrorMsg('');
-  };
+  // Semifinal Matchups Construction:
+  // G1: Rank 1 (A) & Rank 2 (B) vs Rank 7 (A) & Rank 8 (B)
+  // G2: Rank 4 (A) & Rank 3 (B) vs Rank 6 (A) & Rank 5 (B)
+  const semifinalMatchups = useMemo(() => {
+    if (activeTop8.length < 8) return null;
 
-  const rankedPlayoffWinners = useMemo(() => {
-    if (playoffMatches.length < 4 || playoffTeams.length < 8) return [];
-    const winners = [];
+    const r1 = { ...activeTop8[0], role: 'A' };
+    const r2 = { ...activeTop8[1], role: 'B' };
+    const r3 = { ...activeTop8[2], role: 'B' };
+    const r4 = { ...activeTop8[3], role: 'A' };
+    const r5 = { ...activeTop8[4], role: 'B' };
+    const r6 = { ...activeTop8[5], role: 'A' };
+    const r7 = { ...activeTop8[6], role: 'A' };
+    const r8 = { ...activeTop8[7], role: 'B' };
 
-    for (const m of playoffMatches) {
-      const evalRes = evaluateSeries(m.games);
-      if (!evalRes.winnerSide) return [];
-
-      const t1 = playoffTeamMap[m.team1Id];
-      const t2 = playoffTeamMap[m.team2Id];
-      if (!t1 || !t2) return [];
-
-      if (evalRes.winnerSide === 'team1') {
-        winners.push({
-          ...t1,
-          matchId: m.id,
-          pf: evalRes.t1Points,
-          pa: evalRes.t2Points,
-          pointDiff: evalRes.t1Points - evalRes.t2Points
-        });
-      } else {
-        winners.push({
-          ...t2,
-          matchId: m.id,
-          pf: evalRes.t2Points,
-          pa: evalRes.t1Points,
-          pointDiff: evalRes.t2Points - evalRes.t1Points
-        });
-      }
+    const g1s1 = sfScores.g1.score1 === '' ? null : Number(sfScores.g1.score1);
+    const g1s2 = sfScores.g1.score2 === '' ? null : Number(sfScores.g1.score2);
+    let g1Winner = null;
+    if (g1s1 !== null && g1s2 !== null && g1s1 !== g1s2) {
+      g1Winner = g1s1 > g1s2 ? { playerA: r1, playerB: r2, team: 1 } : { playerA: r7, playerB: r8, team: 2 };
     }
 
-    return winners
-      .sort((a, b) => {
-        if (b.pointDiff !== a.pointDiff) return b.pointDiff - a.pointDiff;
-        if (b.pf !== a.pf) return b.pf - a.pf;
-        return a.seedRank - b.seedRank;
-      })
-      .map((w, idx) => ({
-        ...w,
-        winnerRank: idx + 1,
-        winnerLabel: `Winner Rank #${idx + 1}`
-      }));
-  }, [playoffMatches, playoffTeams, playoffTeamMap]);
-
-  const canBuildSemisFromRounds = useMemo(() => {
-    return playoffRoundTeams.length >= 4 && playoffRoundStandings.length >= 4;
-  }, [playoffRoundTeams.length, playoffRoundStandings.length]);
-
-  const canGoStraightToChampionshipFromRounds = useMemo(() => {
-    return playoffRoundTeams.length > 0 && playoffRoundTeams.length < 4 && playoffRoundStandings.length >= 2;
-  }, [playoffRoundTeams.length, playoffRoundStandings.length]);
-
-  // --- GENERATE SEMIFINALS (FROM TOP 4 OF PLAYOFF ROUNDS OR 8-TEAM BRACKET) ---
-  const generateSemifinals = () => {
-    let top4ForSemis = [];
-
-    if (playoffRoundTeams.length > 0) {
-      if (playoffRoundTeams.length < 4) {
-        setErrorMsg('At least 4 playoff teams are needed to build Semifinals.');
-        return;
-      }
-      top4ForSemis = playoffRoundStandings.slice(0, 4);
-    } else {
-      if (rankedPlayoffWinners.length < 4) {
-        setErrorMsg('Please complete all 4 playoff series first.');
-        return;
-      }
-      top4ForSemis = rankedPlayoffWinners;
-    }
-
-    const historyUpToPlayoffs = buildPastPartnershipsSet({
-      includeQualifying: true,
-      includePlayoffs: true
-    });
-
-    const swappedSemis = swapAdjacentRankPartners(top4ForSemis, 'SF', historyUpToPlayoffs);
-
-    const builtSemis = [
-      {
-        id: 'SM-1',
-        label: 'Semifinal Match 1: Rank #1 vs Rank #4',
-        team1: swappedSemis[0],
-        team2: swappedSemis[3],
-        games: createSeriesGames('SM-1', playoffBestOf),
-        score1: '',
-        score2: ''
-      },
-      {
-        id: 'SM-2',
-        label: 'Semifinal Match 2: Rank #2 vs Rank #3',
-        team1: swappedSemis[1],
-        team2: swappedSemis[2],
-        games: createSeriesGames('SM-2', playoffBestOf),
-        score1: '',
-        score2: ''
-      }
-    ];
-
-    setSemiMatches(builtSemis);
-    setChampionshipTeams(null);
-    setChampionshipMatches([]);
-    setErrorMsg('');
-  };
-
-  const handleSemiGameScoreChange = (semiIdx, gameIdx, field, val) => {
-    if (val !== '' && !/^\d+$/.test(val)) return;
-    setSemiMatches(prev => {
-      const copy = prev.map(m => ({
-        ...m,
-        games: (m.games || []).map(g => ({ ...g }))
-      }));
-      copy[semiIdx].games[gameIdx][field] = val;
-      if (gameIdx === 0) copy[semiIdx][field] = val;
-      return copy;
-    });
-    setChampionshipTeams(null);
-    setChampionshipMatches([]);
-    setErrorMsg('');
-  };
-
-  const simulateAllSemifinals = () => {
-    setSemiMatches(prev =>
-      prev.map(m => {
-        const bestOf = m.games?.length || playoffBestOf;
-        const winsNeeded = Math.ceil(bestOf / 2);
-        let w1 = 0;
-        let w2 = 0;
-        const nextGames = (m.games || createSeriesGames(m.id, bestOf)).map(g => {
-          if (w1 >= winsNeeded || w2 >= winsNeeded) {
-            return { ...g, score1: '', score2: '' };
-          }
-          const [s1, s2] = generateRandomScores(11, 21);
-          if (parseInt(s1, 10) > parseInt(s2, 10)) w1 += 1;
-          else w2 += 1;
-          return { ...g, score1: s1, score2: s2 };
-        });
-        return {
-          ...m,
-          games: nextGames,
-          score1: nextGames[0]?.score1 ?? '',
-          score2: nextGames[0]?.score2 ?? ''
-        };
-      })
-    );
-    setChampionshipTeams(null);
-    setChampionshipMatches([]);
-    setErrorMsg('');
-  };
-
-  const semifinalWinners = useMemo(() => {
-    if (semiMatches.length < 2) return [];
-    const winners = [];
-    for (const m of semiMatches) {
-      const evalRes = evaluateSeries(m.games);
-      if (!evalRes.winnerSide) return [];
-      winners.push(evalRes.winnerSide === 'team1' ? m.team1 : m.team2);
-    }
-    return winners;
-  }, [semiMatches]);
-
-  // --- PROCEED TO CHAMPIONSHIP ---
-  const proceedToChampionshipFromSemis = () => {
-    if (semifinalWinners.length < 2) {
-      setErrorMsg('Complete both semifinal series to advance to the Championship.');
-      return;
-    }
-
-    const w1 = semifinalWinners[0];
-    const w2 = semifinalWinners[1];
-
-    const fullTournamentHistory = buildPastPartnershipsSet({
-      includeQualifying: true,
-      includePlayoffs: true,
-      includeSemis: true
-    });
-
-    const resolvedFinalPair = resolveAdjacentPair(w1, w2, fullTournamentHistory);
-
-    setChampionshipTeams({
-      team1: {
-        id: 'CH-1',
-        name: 'Championship Team 1',
-        playerA: resolvedFinalPair.pair1[0],
-        playerB: resolvedFinalPair.pair1[1],
-        isAlternateSwap: resolvedFinalPair.isAlternateSwap,
-        swapNote: resolvedFinalPair.swapNote
-      },
-      team2: {
-        id: 'CH-2',
-        name: 'Championship Team 2',
-        playerA: resolvedFinalPair.pair2[0],
-        playerB: resolvedFinalPair.pair2[1],
-        isAlternateSwap: resolvedFinalPair.isAlternateSwap,
-        swapNote: resolvedFinalPair.swapNote
-      }
-    });
-    setChampionshipMatches(createSeriesGames('CG', bestOfCount));
-    setErrorMsg('');
-    setStage('championship');
-  };
-
-  const proceedToChampionshipFromTop2Rounds = () => {
-    if (playoffRoundStandings.length < 2) return;
-    const w1 = playoffRoundStandings[0];
-    const w2 = playoffRoundStandings[1];
-
-    const history = buildPastPartnershipsSet({
-      includeQualifying: true,
-      includePlayoffs: true
-    });
-    const resolvedFinalPair = resolveAdjacentPair(w1, w2, history);
-
-    setChampionshipTeams({
-      team1: {
-        id: 'CH-1',
-        name: 'Championship Team 1',
-        playerA: resolvedFinalPair.pair1[0],
-        playerB: resolvedFinalPair.pair1[1],
-        isAlternateSwap: resolvedFinalPair.isAlternateSwap,
-        swapNote: resolvedFinalPair.swapNote
-      },
-      team2: {
-        id: 'CH-2',
-        name: 'Championship Team 2',
-        playerA: resolvedFinalPair.pair2[0],
-        playerB: resolvedFinalPair.pair2[1],
-        isAlternateSwap: resolvedFinalPair.isAlternateSwap,
-        swapNote: resolvedFinalPair.swapNote
-      }
-    });
-    setChampionshipMatches(createSeriesGames('CG', bestOfCount));
-    setErrorMsg('');
-    setStage('championship');
-  };
-
-  const handleChampionshipScoreChange = (idx, field, val) => {
-    if (val !== '' && !/^\d+$/.test(val)) return;
-    setChampionshipMatches(prev => {
-      const copy = prev.map(m => ({ ...m }));
-      copy[idx][field] = val;
-      return copy;
-    });
-    setErrorMsg('');
-  };
-
-  const simulateChampionship = () => {
-    const winsNeeded = Math.ceil(bestOfCount / 2);
-    let t1Wins = 0;
-    let t2Wins = 0;
-
-    setChampionshipMatches(prev =>
-      prev.map(m => {
-        if (t1Wins >= winsNeeded || t2Wins >= winsNeeded) {
-          return { ...m, score1: '', score2: '' };
-        }
-        const [s1, s2] = generateRandomScores(15, 21);
-        const n1 = parseInt(s1, 10);
-        const n2 = parseInt(s2, 10);
-        if (n1 > n2) t1Wins++;
-        else t2Wins++;
-        return { ...m, score1: s1, score2: s2 };
-      })
-    );
-    setErrorMsg('');
-  };
-
-  const championshipSummary = useMemo(() => {
-    if (!championshipTeams || championshipMatches.length === 0) return null;
-    const evalRes = evaluateSeries(championshipMatches);
-
-    let champion = null;
-    if (evalRes.winnerSide === 'team1') {
-      champion = { ...championshipTeams.team1, seriesRecord: `${evalRes.t1Wins} - ${evalRes.t2Wins}` };
-    } else if (evalRes.winnerSide === 'team2') {
-      champion = { ...championshipTeams.team2, seriesRecord: `${evalRes.t2Wins} - ${evalRes.t1Wins}` };
+    const g2s1 = sfScores.g2.score1 === '' ? null : Number(sfScores.g2.score1);
+    const g2s2 = sfScores.g2.score2 === '' ? null : Number(sfScores.g2.score2);
+    let g2Winner = null;
+    if (g2s1 !== null && g2s2 !== null && g2s1 !== g2s2) {
+      g2Winner = g2s1 > g2s2 ? { playerA: r4, playerB: r3, team: 1 } : { playerA: r6, playerB: r5, team: 2 };
     }
 
     return {
-      t1Wins: evalRes.t1Wins,
-      t2Wins: evalRes.t2Wins,
-      winsNeeded: evalRes.winsNeeded,
-      champion
+      g1: {
+        team1: [r1, r2],
+        team2: [r7, r8],
+        winner: g1Winner,
+      },
+      g2: {
+        team1: [r4, r3],
+        team2: [r6, r5],
+        winner: g2Winner,
+      },
     };
-  }, [championshipTeams, championshipMatches]);
+  }, [activeTop8, sfScores]);
 
-  const resetTournament = () => {
-    setStage('setup');
-    setTeams([]);
-    setRounds([]);
-    setPlayoffRoundTeams([]);
-    setPlayoffRoundMatches([]);
-    setPlayoffTeams([]);
-    setPlayoffMatches([]);
-    setSemiMatches([]);
-    setChampionshipTeams(null);
-    setChampionshipMatches([]);
-    setErrorMsg('');
+  // Championship Matchup Construction:
+  // [G1 Winner (A) & G2 Winner (A)] vs [G1 Winner (B) & G2 Winner (B)]
+  const championshipMatchup = useMemo(() => {
+    if (!semifinalMatchups?.g1.winner || !semifinalMatchups?.g2.winner) return null;
+
+    const teamA = [
+      { ...semifinalMatchups.g1.winner.playerA, sourceGame: 'G1 Winner' },
+      { ...semifinalMatchups.g2.winner.playerA, sourceGame: 'G2 Winner' },
+    ];
+    const teamB = [
+      { ...semifinalMatchups.g1.winner.playerB, sourceGame: 'G1 Winner' },
+      { ...semifinalMatchups.g2.winner.playerB, sourceGame: 'G2 Winner' },
+    ];
+
+    const cs1 = champScore.score1 === '' ? null : Number(champScore.score1);
+    const cs2 = champScore.score2 === '' ? null : Number(champScore.score2);
+    let champions = null;
+    if (cs1 !== null && cs2 !== null && cs1 !== cs2) {
+      champions =
+        cs1 > cs2
+          ? { teamLabel: 'Team A (G1 & G2 Winners A)', players: teamA, score: `${cs1} - ${cs2}` }
+          : { teamLabel: 'Team B (G1 & G2 Winners B)', players: teamB, score: `${cs2} - ${cs1}` };
+    }
+
+    return {
+      teamA,
+      teamB,
+      champions,
+    };
+  }, [semifinalMatchups, champScore]);
+
+  // Group Elimination Matches by Round
+  const matchesByRound = useMemo(() => {
+    const groups = {};
+    elimMatches.forEach((m) => {
+      if (!groups[m.round]) groups[m.round] = [];
+      groups[m.round].push(m);
+    });
+    return Object.entries(groups).sort((a, b) => Number(a[0]) - Number(b[0]));
+  }, [elimMatches]);
+
+  // Copy Tournament Summary to Clipboard
+  const handleCopySummary = () => {
+    const lines = [
+      `🏆 DOUBLES TOURNAMENT RESULTS (${players.length} Players, ${gamesPerPlayer} Games/Player)`,
+      `====================================================`,
+      `ELIMINATION STANDINGS (TOP 8 QUALIFY):`,
+      ...standings.map(
+        (s) =>
+          `#${s.rank} ${s.name} — ${s.wins}W-${s.losses}L | Diff: ${s.diff >= 0 ? `+${s.diff}` : s.diff} | PF: ${s.pf}`
+      ),
+    ];
+
+    if (semifinalMatchups) {
+      lines.push(`\nSEMIFINALS (TOP 8 A/B CROSSOVER):`);
+      lines.push(
+        `G1: #${semifinalMatchups.g1.team1[0].rank} ${semifinalMatchups.g1.team1[0].name} (A) & #${semifinalMatchups.g1.team1[1].rank} ${semifinalMatchups.g1.team1[1].name} (B) [${sfScores.g1.score1 || '-'}] vs [${sfScores.g1.score2 || '-'}] #${semifinalMatchups.g1.team2[0].rank} ${semifinalMatchups.g1.team2[0].name} (A) & #${semifinalMatchups.g1.team2[1].rank} ${semifinalMatchups.g1.team2[1].name} (B)`
+      );
+      lines.push(
+        `G2: #${semifinalMatchups.g2.team1[0].rank} ${semifinalMatchups.g2.team1[0].name} (A) & #${semifinalMatchups.g2.team1[1].rank} ${semifinalMatchups.g2.team1[1].name} (B) [${sfScores.g2.score1 || '-'}] vs [${sfScores.g2.score2 || '-'}] #${semifinalMatchups.g2.team2[0].rank} ${semifinalMatchups.g2.team2[0].name} (A) & #${semifinalMatchups.g2.team2[1].rank} ${semifinalMatchups.g2.team2[1].name} (B)`
+      );
+    }
+
+    if (championshipMatchup) {
+      lines.push(`\nCHAMPIONSHIP FINALE:`);
+      lines.push(
+        `${championshipMatchup.teamA[0].name} (A) & ${championshipMatchup.teamA[1].name} (A) [${champScore.score1 || '-'}] vs [${champScore.score2 || '-'}] ${championshipMatchup.teamB[0].name} (B) & ${championshipMatchup.teamB[1].name} (B)`
+      );
+      if (championshipMatchup.champions) {
+        lines.push(
+          `\n👑 CHAMPIONS: ${championshipMatchup.champions.players[0].name} & ${championshipMatchup.champions.players[1].name} (${championshipMatchup.champions.score})`
+        );
+      }
+    }
+
+    navigator.clipboard?.writeText(lines.join('\n'));
+    setCopiedSummary(true);
+    setTimeout(() => setCopiedSummary(false), 2500);
   };
 
-  const BadgeA = () => (
-    <span className="inline-flex items-center justify-center px-2 py-0.5 text-xs font-bold tracking-wider uppercase rounded-md bg-blue-100 text-blue-800 dark:bg-blue-950/80 dark:text-blue-300 border border-blue-200 dark:border-blue-800 shrink-0">
-      A
-    </span>
-  );
-
-  const BadgeB = () => (
-    <span className="inline-flex items-center justify-center px-2 py-0.5 text-xs font-bold tracking-wider uppercase rounded-md bg-sky-100 text-sky-800 dark:bg-sky-950/80 dark:text-sky-300 border border-sky-200 dark:border-sky-800 shrink-0">
-      B
-    </span>
-  );
-
-  const AltSwapBadge = ({ note }) => {
-    if (!note) return null;
-    return (
-      <span
-        title="Alternative adjacent swap combination used to avoid repeating an earlier partnership"
-        className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold rounded-full bg-amber-100/90 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 border border-amber-300/80 dark:border-amber-800/80"
-      >
-        <ShieldCheck className="w-3 h-3 shrink-0" />
-        <span>{note}</span>
-      </span>
-    );
+  // Reset full tournament back to Setup
+  const handleFullReset = () => {
+    setElimMatches([]);
+    setScheduleStats(null);
+    setSemifinalLockedSeeds(null);
+    setSfScores({ g1: { score1: '', score2: '' }, g2: { score1: '', score2: '' } });
+    setChampScore({ score1: '', score2: '' });
+    setActiveTab('setup');
   };
-
-  const numTeams = totalPlayers / 2;
-  const maxQualifyingGames = getMaxQualifyingGamesPerTeam(numTeams);
-  const uniqueOpponentCap = Math.max(1, numTeams - 1);
-  const validPlayoffSizes = getValidPlayoffSizes(numTeams);
 
   return (
-    <div className="min-h-screen bg-slate-50/60 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans antialiased">
-      {/* Header */}
-      <header className="sticky top-0 z-30 bg-white/85 dark:bg-slate-900/85 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-700 via-blue-600 to-sky-500 flex items-center justify-center text-white shadow-md shadow-blue-500/25 shrink-0">
-              <Trophy className="w-5 h-5" />
+    <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-slate-950 text-slate-100 font-sans selection:bg-emerald-500/30 selection:text-emerald-200 flex flex-col">
+      {/* Top Navigation & Tournament Stepper Header */}
+      <header className="sticky top-0 z-30 w-full bg-slate-900/95 backdrop-blur-md border-b border-slate-800">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3.5">
+          <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3.5">
+            {/* Brand Title */}
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 shrink-0 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center shadow-lg shadow-emerald-950/50">
+                <Trophy className="w-5 h-5 text-slate-950 stroke-[2.5]" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    role="heading"
+                    aria-level={1}
+                    className="text-base sm:text-lg font-bold tracking-tight text-white leading-snug m-0"
+                  >
+                    PickleBol-anons — Doubles Tournament Manager
+                  </div>
+                  <span className="hidden sm:inline-flex shrink-0 items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                    Individual → Top 8 Finals
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400 mt-0.5 truncate">
+                  {elimMatches.length > 0
+                    ? `${players.length} Players • ${gamesPerPlayer} Games/Player • ${elimMatches.length} Matches • ${courtsCount} ${
+                        courtsCount === 1 ? 'Court' : 'Courts'
+                      }`
+                    : 'Unique Rotating Partners • Top 8 A/B Semifinals • Cross-Paired Championship'}
+                </p>
+              </div>
             </div>
-            <h1 className="text-base sm:text-lg font-bold tracking-tight truncate">
-              The Great Divide Open Play
-            </h1>
-          </div>
 
-          {stage !== 'setup' && (
-            <button
-              onClick={resetTournament}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 transition cursor-pointer shrink-0"
-            >
-              <RotateCcw className="w-4 h-4 text-slate-500" />
-              <span>Reset</span>
-            </button>
-          )}
-        </div>
-
-        {/* Stage Stepper */}
-        <div className="bg-slate-100/70 dark:bg-slate-900/50 border-t border-slate-200/60 dark:border-slate-800">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2 flex items-center gap-2 overflow-x-auto">
-            {[
-              { id: 'setup', label: '0. Setup', icon: UserPlus, enabled: true },
-              { id: 'qualifying', label: '1. Qualifying', icon: ListOrdered, enabled: teams.length > 0 },
-              { id: 'playoffs', label: '2. Playoffs & Semis', icon: Swords, enabled: playoffRoundTeams.length > 0 || playoffTeams.length === 8 },
-              { id: 'championship', label: `3. Championship (Best of ${bestOfCount})`, icon: Trophy, enabled: Boolean(championshipTeams) }
-            ].map((tab, idx) => {
-              const Icon = tab.icon;
-              const active = stage === tab.id;
-              return (
-                <React.Fragment key={tab.id}>
+            {/* Stage Stepper Navigation */}
+            <nav className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
+              {[
+                { id: 'setup', label: '1. Setup', icon: Settings, enabled: true },
+                {
+                  id: 'elimination',
+                  label: '2. Elimination',
+                  icon: LayoutGrid,
+                  enabled: elimMatches.length > 0,
+                  badge: elimMatches.length > 0 ? `${completedElimCount}/${elimMatches.length}` : null,
+                },
+                {
+                  id: 'semifinals',
+                  label: '3. Semifinals',
+                  icon: Swords,
+                  enabled: elimMatches.length > 0,
+                  badge: semifinalLockedSeeds ? 'Locked' : null,
+                },
+                {
+                  id: 'championship',
+                  label: '4. Championship',
+                  icon: Award,
+                  enabled: elimMatches.length > 0,
+                  badge: championshipMatchup?.champions ? 'Crown' : null,
+                },
+              ].map((step) => {
+                const Icon = step.icon;
+                const isActive = activeTab === step.id;
+                return (
                   <button
-                    disabled={!tab.enabled}
-                    onClick={() => { setErrorMsg(''); setStage(tab.id); }}
-                    className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap transition ${
-                      active
-                        ? 'bg-blue-600 text-white shadow-sm'
-                        : tab.enabled
-                        ? 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 cursor-pointer'
-                        : 'text-slate-400 dark:text-slate-600 cursor-not-allowed opacity-60'
+                    key={step.id}
+                    onClick={() => step.enabled && setActiveTab(step.id)}
+                    disabled={!step.enabled}
+                    className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-all whitespace-nowrap ${
+                      isActive
+                        ? 'bg-emerald-500 text-slate-950 shadow-md shadow-emerald-500/20'
+                        : step.enabled
+                        ? 'bg-slate-800/80 text-slate-300 hover:bg-slate-800 hover:text-white border border-slate-700/70'
+                        : 'bg-slate-900/50 text-slate-600 border border-slate-800/60 cursor-not-allowed'
                     }`}
                   >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span>{tab.label}</span>
+                    <Icon className="w-4 h-4" />
+                    <span>{step.label}</span>
+                    {step.badge && (
+                      <span
+                        className={`px-1.5 py-0.5 text-[10px] rounded-md font-bold ${
+                          isActive
+                            ? 'bg-slate-950/20 text-slate-950'
+                            : 'bg-slate-700 text-slate-200'
+                        }`}
+                      >
+                        {step.badge}
+                      </span>
+                    )}
                   </button>
-                  {idx < 3 && <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />}
-                </React.Fragment>
-              );
-            })}
+                );
+              })}
+
+              {elimMatches.length > 0 && (
+                <button
+                  onClick={handleCopySummary}
+                  title="Copy Standings & Results"
+                  className="ml-1 p-2 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700/70 transition-colors"
+                >
+                  {copiedSummary ? (
+                    <Check className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <Copy className="w-4 h-4" />
+                  )}
+                </button>
+              )}
+            </nav>
           </div>
         </div>
       </header>
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
-        {errorMsg && (
-          <div className="mb-6 p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 flex items-center gap-3 text-rose-700 dark:text-rose-300 text-sm">
-            <AlertCircle className="w-5 h-5 shrink-0 text-rose-600" />
-            <span className="font-medium">{errorMsg}</span>
-          </div>
-        )}
+      {/* Main Content Container */}
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+        {/* ==================== TAB 1: TOURNAMENT SETUP ==================== */}
+        {activeTab === 'setup' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* Left Column: Configuration Parameters */}
+            <div className="lg:col-span-5 space-y-6">
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl">
+                <div className="flex items-center justify-between mb-4">
+                  <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                    <Settings className="w-5 h-5 text-emerald-400" />
+                    Tournament Parameters
+                  </h2>
+                  {elimMatches.length > 0 && (
+                    <button
+                      onClick={handleFullReset}
+                      className="text-xs text-rose-400 hover:text-rose-300 flex items-center gap-1 font-medium"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Reset Active
+                    </button>
+                  )}
+                </div>
 
-        {/* ===================================================================== */}
-        {/* STAGE 0: SETUP                                                        */}
-        {/* ===================================================================== */}
-        {stage === 'setup' && (
-          <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-6 sm:p-8 shadow-xs space-y-6">
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 pb-6 border-b border-slate-100 dark:border-slate-800">
-              {/* Total Players */}
-              <div>
-                <label className="block text-sm font-bold mb-2">
-                  Total Players (Even, 4 - 32)
-                </label>
-                <div className="flex items-center gap-3">
-                  <button
-                    onClick={() => handlePlayerCountChange(Math.max(4, totalPlayers - 2))}
-                    disabled={totalPlayers <= 4}
-                    className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 flex items-center justify-center font-bold disabled:opacity-40 cursor-pointer"
-                  >
-                    <Minus className="w-5 h-5" />
-                  </button>
-                  <div className="flex-1 text-center py-2.5 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 font-mono font-bold text-sm">
-                    {totalPlayers} Players ({numTeams} Teams)
+                {/* Quick-Adjust Presets */}
+                <div className="mb-5">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+                    Quick-Adjust Presets
                   </div>
-                  <button
-                    onClick={() => handlePlayerCountChange(Math.min(32, totalPlayers + 2))}
-                    disabled={totalPlayers >= 32}
-                    className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 flex items-center justify-center font-bold disabled:opacity-40 cursor-pointer"
-                  >
-                    <Plus className="w-5 h-5" />
-                  </button>
-                </div>
-                {totalPlayers === 14 && (
-                  <p className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 mt-1.5">
-                    14 Players (7 Teams): All 7 teams advance to Playoff rounds; Top 4 advance to Semifinals.
-                  </p>
-                )}
-              </div>
-
-              {/* Qualifying Games Per Team (No Repeating Opponents) */}
-              <div>
-                <label className="block text-sm font-bold mb-2">
-                  Qualifying Games Per Team
-                </label>
-                <div className="flex items-center gap-3">
-                  <button
-                    onClick={() => setMatchesPerTeam(prev => Math.max(1, prev - 1))}
-                    disabled={matchesPerTeam <= 1}
-                    className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 flex items-center justify-center font-bold disabled:opacity-40 cursor-pointer"
-                  >
-                    <Minus className="w-5 h-5" />
-                  </button>
-                  <div className="flex-1 text-center py-2.5 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 font-mono font-bold text-sm">
-                    {matchesPerTeam} / {maxQualifyingGames} Games
-                  </div>
-                  <button
-                    onClick={() => setMatchesPerTeam(prev => Math.min(maxQualifyingGames, prev + 1))}
-                    disabled={matchesPerTeam >= maxQualifyingGames}
-                    className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 flex items-center justify-center font-bold disabled:opacity-40 cursor-pointer"
-                  >
-                    <Plus className="w-5 h-5" />
-                  </button>
-                </div>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
-                  Up to {uniqueOpponentCap} unique opponent{uniqueOpponentCap === 1 ? '' : 's'}; repeats allowed if exceeded.
-                </p>
-              </div>
-
-              {/* Playoff Advancing Teams */}
-              <div>
-                <label className="block text-sm font-bold mb-2">
-                  Playoff Advancing Teams
-                </label>
-                <select
-                  value={playoffSize}
-                  onChange={(e) => {
-                    const nextSize = parseInt(e.target.value, 10);
-                    setPlayoffSize(nextSize);
-                    if (nextSize === 8) {
-                      setPlayoffRoundsCount(1);
-                    }
-                  }}
-                  aria-label="Playoff Advancing Teams"
-                  className="w-full py-2.5 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-sm font-bold"
-                >
-                  {validPlayoffSizes.map(size => (
-                    <option key={size} value={size}>
-                      {size === numTeams ? `All ${size} Teams` : `Top ${size} Teams`}{' '}
-                      {size === 8 ? '(8-Team Bracket)' : '(Randomized Rounds)'}
-                    </option>
-                  ))}
-                </select>
-
-                {playoffSize < 8 && (
-                  <div className="mt-3">
-                    <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 mb-1.5">
-                      Playoff Rounds (Randomized Matchups)
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <button
-                        onClick={() => setPlayoffRoundsCount(prev => Math.max(1, prev - 1))}
-                        disabled={playoffRoundsCount <= 1}
-                        className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 flex items-center justify-center font-bold disabled:opacity-40 cursor-pointer"
-                      >
-                        <Minus className="w-4 h-4" />
-                      </button>
-                      <div className="flex-1 text-center py-1.5 px-2.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-950/30 font-mono font-bold text-xs text-blue-800 dark:text-blue-200">
-                        {playoffRoundsCount} {playoffRoundsCount === 1 ? 'Round' : 'Rounds'}
-                      </div>
-                      <button
-                        onClick={() => setPlayoffRoundsCount(prev => Math.min(8, prev + 1))}
-                        disabled={playoffRoundsCount >= 8}
-                        className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 flex items-center justify-center font-bold disabled:opacity-40 cursor-pointer"
-                      >
-                        <Plus className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Series Games Per Pair & Championship */}
-              <div className="space-y-3">
-                <div>
-                  <label className="block text-sm font-bold mb-2">
-                    Playoff / Semi Games Per Pair
-                  </label>
-                  <select
-                    value={playoffBestOf}
-                    onChange={(e) => setPlayoffBestOf(parseInt(e.target.value, 10))}
-                    aria-label="Playoff Games Per Pair"
-                    className="w-full py-2.5 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-sm font-bold"
-                  >
-                    <option value={1}>Best of 1 Game</option>
-                    <option value={3}>Best of 3 Games</option>
-                    <option value={5}>Best of 5 Games</option>
-                    <option value={7}>Best of 7 Games</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 mb-1.5">
-                    Championship Series Format
-                  </label>
-                  <select
-                    value={bestOfCount}
-                    onChange={(e) => setBestOfCount(parseInt(e.target.value, 10))}
-                    aria-label="Championship Best Of Format"
-                    className="w-full py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-xs font-bold"
-                  >
-                    <option value={1}>Best of 1 Game</option>
-                    <option value={3}>Best of 3 Games</option>
-                    <option value={5}>Best of 5 Games</option>
-                    <option value={7}>Best of 7 Games</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-              <h2 className="text-lg font-bold flex items-center gap-2">
-                <Users className="w-5 h-5 text-blue-600" />
-                <span>Player Roster ({totalPlayers})</span>
-              </h2>
-
-              <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  onClick={handleAutoFill}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 transition cursor-pointer"
-                >
-                  <Sparkles className="w-4 h-4 text-blue-500" />
-                  <span>Auto-Fill Names</span>
-                </button>
-                <button
-                  onClick={handleClearInputs}
-                  className="px-3.5 py-2.5 rounded-xl text-sm font-semibold border border-slate-200 dark:border-slate-700 hover:bg-slate-100 transition cursor-pointer"
-                >
-                  Clear
-                </button>
-                <button
-                  onClick={startTournament}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/25 transition cursor-pointer"
-                >
-                  <Shuffle className="w-4 h-4" />
-                  <span>Randomize Teams & Start</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3.5">
-              {playerInputs.map((name, idx) => (
-                <div key={idx} className="relative">
-                  <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-mono font-semibold text-slate-400">
-                    #{String(idx + 1).padStart(2, '0')}
-                  </span>
-                  <input
-                    type="text"
-                    value={name}
-                    onChange={(e) => handlePlayerChange(idx, e.target.value)}
-                    placeholder={`Player ${String(idx + 1).padStart(2, '0')}`}
-                    className="w-full pl-12 pr-3.5 py-3 text-sm font-medium rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/40 focus:bg-white dark:focus:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* ===================================================================== */}
-        {/* STAGE 1: QUALIFYING                                                   */}
-        {/* ===================================================================== */}
-        {stage === 'qualifying' && (
-          <div className="space-y-6">
-            <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-5 sm:p-6 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-              <div>
-                <div className="flex items-center gap-3 flex-wrap">
-                  <h2 className="text-xl font-bold">Stage 1: Qualifying Ladder</h2>
-                  <span className="px-3 py-1 text-xs font-bold rounded-full bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
-                    {completedQualifyingMatches} / {totalQualifyingMatchesCount} Completed
-                  </span>
-                </div>
-                <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  {Math.min(playoffSize, teams.length) === teams.length
-                    ? `All ${teams.length} teams advance to the Playoff rounds.`
-                    : `Top ${Math.min(playoffSize, teams.length)} of ${teams.length} teams advance to Playoffs.`}
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  onClick={startTournament}
-                  className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-sm font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 transition cursor-pointer"
-                >
-                  <Shuffle className="w-4 h-4 text-blue-600" />
-                  <span>Re-Randomize</span>
-                </button>
-                <button
-                  onClick={simulateAllQualifying}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 transition cursor-pointer"
-                >
-                  <Play className="w-4 h-4 text-emerald-600" />
-                  <span>Simulate All</span>
-                </button>
-                <button
-                  onClick={proceedToPlayoffs}
-                  className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold transition cursor-pointer ${
-                    completedQualifyingMatches === totalQualifyingMatchesCount
-                      ? 'bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/25'
-                      : 'bg-slate-200 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
-                  }`}
-                >
-                  <span>Start Playoffs</span>
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-
-            {/* Generated Team Pairings Overview */}
-            <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-5 shadow-xs">
-              <div className="flex items-center justify-between gap-2 mb-3.5">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-2">
-                  <Users className="w-4 h-4 text-blue-600" />
-                  <span>Generated Team Pairings ({teams.length} Teams)</span>
-                </h3>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
-                {teams.map((t) => (
-                  <div
-                    key={t.id}
-                    className="p-3.5 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/30"
-                  >
-                    <div className="text-xs font-extrabold text-blue-600 dark:text-blue-400 mb-1.5">
-                      {t.name}
-                    </div>
-                    <div className="flex items-center gap-1.5 text-xs font-semibold">
-                      <BadgeA /> <span className="truncate">{t.playerA}</span>
-                    </div>
-                    <div className="flex items-center gap-1.5 text-xs font-semibold mt-1">
-                      <BadgeB /> <span className="truncate">{t.playerB}</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-              {/* Matches */}
-              <div className="xl:col-span-7 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
-                <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/50 dark:bg-slate-900/40">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {rounds.map((roundObj, idx) => {
-                      const rNum = idx + 1;
-                      const roundMatches = roundObj.matches || [];
-                      const isComplete = roundMatches.length > 0 && roundMatches.every(m => {
-                        const s1 = parseInt(m.score1, 10);
-                        const s2 = parseInt(m.score2, 10);
-                        return m.score1 !== '' && m.score2 !== '' && !isNaN(s1) && !isNaN(s2) && s1 !== s2;
-                      });
+                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-2">
+                    {tournamentPresets.map((preset) => {
+                      const isCurrent =
+                        playerCount === preset.players &&
+                        gamesPerPlayer === preset.games &&
+                        courtsCount === preset.courts;
                       return (
                         <button
-                          key={rNum}
-                          onClick={() => setActiveRoundTab(rNum)}
-                          className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition cursor-pointer ${
-                            activeRoundTab === rNum
-                              ? 'bg-blue-600 text-white'
-                              : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                          key={preset.label}
+                          type="button"
+                          onClick={() => handleApplyPreset(preset)}
+                          className={`px-3 py-2 rounded-xl text-xs font-mono font-bold border text-left transition-all ${
+                            isCurrent
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/50'
+                              : 'bg-slate-950/80 text-slate-300 border-slate-800 hover:border-slate-700 hover:text-white'
                           }`}
                         >
-                          <span>Round {rNum}</span>
-                          {isComplete && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}
+                          {preset.label}
                         </button>
                       );
                     })}
                   </div>
-                  <button
-                    onClick={() => simulateSingleRound(activeRoundTab - 1)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 cursor-pointer"
-                  >
-                    <Play className="w-3.5 h-3.5" />
-                    <span>Simulate R{activeRoundTab}</span>
-                  </button>
                 </div>
 
-                <div className="p-4 sm:p-5 space-y-3">
-                  {rounds[activeRoundTab - 1]?.byeTeamId && teamMap[rounds[activeRoundTab - 1].byeTeamId] && (
-                    <div className="px-3.5 py-2 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200/80 dark:border-sky-800/60 text-xs font-semibold text-sky-800 dark:text-sky-200">
-                      Round {activeRoundTab} Bye: {teamMap[rounds[activeRoundTab - 1].byeTeamId].name} (
-                      {teamMap[rounds[activeRoundTab - 1].byeTeamId].playerA} &{' '}
-                      {teamMap[rounds[activeRoundTab - 1].byeTeamId].playerB})
+                {/* Live Parameter Readout Grid */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-2.5 mb-5">
+                  <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Players
+                    </div>
+                    <div className="text-lg font-mono font-extrabold text-white mt-0.5">
+                      {playerCount}
+                    </div>
+                    <div className="text-[11px] text-slate-500">Top 8 advance</div>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Games / Player
+                    </div>
+                    <div className="text-lg font-mono font-extrabold text-sky-300 mt-0.5">
+                      {gamesPerPlayer}
+                    </div>
+                    <div className="text-[11px] text-slate-500">{totalSlots} total slots</div>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Total Matches
+                    </div>
+                    <div className="text-lg font-mono font-extrabold text-emerald-300 mt-0.5">
+                      {totalScheduledMatches ?? '—'}
+                    </div>
+                    <div className="text-[11px] text-slate-500">2v2 doubles games</div>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Courts &amp; Rounds
+                    </div>
+                    <div className="text-lg font-mono font-extrabold text-amber-300 mt-0.5">
+                      {courtsCount}C • ~{estimatedRounds ?? '—'}R
+                    </div>
+                    <div className="text-[11px] text-slate-500">Conflict-free waves</div>
+                  </div>
+                </div>
+
+                <div className="space-y-5">
+                  {/* Total Players Slider + Number Input */}
+                  <div>
+                    <div className="flex justify-between items-center mb-2">
+                      <label className="text-sm font-medium text-slate-300">
+                        Total Players (Min 8 for Top 8)
+                      </label>
+                      <span className="px-2.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 font-mono font-bold text-sm border border-emerald-500/30">
+                        {playerCount} Players
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="range"
+                        min={8}
+                        max={32}
+                        value={playerCount}
+                        onChange={(e) => handlePlayerCountChange(e.target.value)}
+                        className="w-full accent-emerald-500 cursor-pointer"
+                      />
+                      <input
+                        type="number"
+                        min={8}
+                        max={32}
+                        value={playerCount}
+                        onChange={(e) => handlePlayerCountChange(e.target.value)}
+                        className="w-16 px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-center font-mono text-sm text-white focus:outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Games Per Player */}
+                  <div>
+                    <div className="flex justify-between items-center mb-2">
+                      <label className="text-sm font-medium text-slate-300">
+                        Elimination Games per Player
+                      </label>
+                      <span className="px-2.5 py-0.5 rounded-md bg-sky-500/15 text-sky-300 font-mono font-bold text-sm border border-sky-500/30">
+                        {gamesPerPlayer} Games
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="range"
+                        min={2}
+                        max={12}
+                        value={gamesPerPlayer}
+                        onChange={(e) => setGamesPerPlayer(Number(e.target.value))}
+                        className="w-full accent-sky-500 cursor-pointer"
+                      />
+                      <input
+                        type="number"
+                        min={2}
+                        max={12}
+                        value={gamesPerPlayer}
+                        onChange={(e) => setGamesPerPlayer(Math.max(1, Number(e.target.value)))}
+                        className="w-16 px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-center font-mono text-sm text-white focus:outline-none focus:border-sky-500"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Available Courts */}
+                  <div>
+                    <div className="flex justify-between items-center mb-2">
+                      <label className="text-sm font-medium text-slate-300">
+                        Available Courts
+                      </label>
+                      <span className="px-2.5 py-0.5 rounded-md bg-amber-500/15 text-amber-300 font-mono font-bold text-sm border border-amber-500/30">
+                        {courtsCount} {courtsCount === 1 ? 'Court' : 'Courts'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="range"
+                        min={1}
+                        max={8}
+                        value={courtsCount}
+                        onChange={(e) => setCourtsCount(Math.max(1, Number(e.target.value)))}
+                        className="w-full accent-amber-500 cursor-pointer"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={8}
+                        value={courtsCount}
+                        onChange={(e) => setCourtsCount(Math.max(1, Number(e.target.value)))}
+                        className="w-16 px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-center font-mono text-sm text-white focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Divisibility & Constraint Feasibility Banner */}
+                  <div
+                    className={`p-4 rounded-xl border space-y-2.5 ${
+                      isCombinationValid
+                        ? 'bg-emerald-950/30 border-emerald-500/30 text-emerald-200'
+                        : 'bg-amber-950/30 border-amber-500/40 text-amber-200'
+                    }`}
+                  >
+                    {isCombinationValid ? (
+                      <>
+                        <div className="flex items-start gap-3">
+                          <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                          <div className="text-xs space-y-1">
+                            <p className="font-semibold text-sm text-emerald-300">
+                              Valid Doubles Matrix ({totalScheduledMatches} Total Matches •{' '}
+                              {totalSlots} Slots)
+                            </p>
+                            <p className="text-emerald-200/80">
+                              ({playerCount} × {gamesPerPlayer}) is divisible by 4. Every player
+                              gets {gamesPerPlayer} individual games across {courtsCount}{' '}
+                              {courtsCount === 1 ? 'court' : 'courts'}.
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="pt-2 border-t border-emerald-500/20 grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                          <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-950/60">
+                            <span className="text-slate-300">Zero Repeat Partners:</span>
+                            <span
+                              className={`font-mono font-bold ${
+                                uniquePartnerFeasible ? 'text-emerald-400' : 'text-amber-300'
+                              }`}
+                            >
+                              {uniquePartnerFeasible ? 'Achievable' : 'Tight Pool'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-950/60">
+                            <span className="text-slate-300">Zero Repeat Opponents:</span>
+                            <span
+                              className={`font-mono font-bold ${
+                                uniqueOpponentFeasible ? 'text-emerald-400' : 'text-amber-300'
+                              }`}
+                            >
+                              {uniqueOpponentFeasible ? 'Achievable' : 'Minimized'}
+                            </span>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="space-y-2.5">
+                        <div className="flex items-start gap-2.5">
+                          <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                          <div className="text-xs">
+                            <p className="font-semibold text-sm text-amber-300">
+                              Adjust Games per Player
+                            </p>
+                            <p className="text-amber-200/80 mt-0.5">
+                              {playerCount} × {gamesPerPlayer} = {totalSlots} slots (needs to be a
+                              multiple of 4 for 2v2 doubles). Select a valid game count below:
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {validGamesSuggestions.map((g) => (
+                            <button
+                              key={g}
+                              type="button"
+                              onClick={() => setGamesPerPlayer(g)}
+                              className="px-2.5 py-1 rounded-md bg-amber-500 text-slate-950 font-bold text-xs hover:bg-amber-400 transition-colors"
+                            >
+                              Set {g} Games ({(playerCount * g) / 4} matches)
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {generationError && (
+                    <div className="p-3 rounded-xl bg-rose-950/40 border border-rose-500/40 text-rose-200 text-xs flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                      <span>{generationError}</span>
                     </div>
                   )}
 
-                  {(rounds[activeRoundTab - 1]?.matches || []).map((match, mIdx) => {
-                    const t1 = teamMap[match.team1Id];
-                    const t2 = teamMap[match.team2Id];
-                    if (!t1 || !t2) return null;
-                    const s1 = parseInt(match.score1, 10);
-                    const s2 = parseInt(match.score2, 10);
-                    const hasWinner = !isNaN(s1) && !isNaN(s2) && s1 !== s2;
-                    const t1Won = hasWinner && s1 > s2;
-                    const t2Won = hasWinner && s2 > s1;
-
-                    return (
-                      <div
-                        key={match.id}
-                        className="p-4 rounded-2xl border border-slate-200/70 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-800/30 flex flex-col sm:flex-row items-center justify-between gap-3"
-                      >
-                        <div className={`flex-1 w-full sm:w-auto text-left sm:text-right ${t1Won ? 'font-bold text-blue-600 dark:text-blue-400' : ''}`}>
-                          <div className="text-sm font-bold">{t1.name}</div>
-                          <div className="mt-1 space-y-1 text-xs">
-                            <div className="flex items-center sm:justify-end gap-1.5">
-                              <span>{t1.playerA}</span> <BadgeA />
-                            </div>
-                            <div className="flex items-center sm:justify-end gap-1.5">
-                              <span>{t1.playerB}</span> <BadgeB />
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2 shrink-0">
-                          <input
-                            type="text"
-                            inputMode="numeric"
-                            maxLength={3}
-                            value={match.score1}
-                            onChange={(e) => handleQualifyingScoreChange(activeRoundTab - 1, mIdx, 'score1', e.target.value)}
-                            placeholder="0"
-                            className="w-14 h-12 text-center font-bold text-base rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                          />
-                          <span className="text-xs font-extrabold text-slate-400">VS</span>
-                          <input
-                            type="text"
-                            inputMode="numeric"
-                            maxLength={3}
-                            value={match.score2}
-                            onChange={(e) => handleQualifyingScoreChange(activeRoundTab - 1, mIdx, 'score2', e.target.value)}
-                            placeholder="0"
-                            className="w-14 h-12 text-center font-bold text-base rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                          />
-                        </div>
-
-                        <div className={`flex-1 w-full sm:w-auto text-left ${t2Won ? 'font-bold text-blue-600 dark:text-blue-400' : ''}`}>
-                          <div className="text-sm font-bold">{t2.name}</div>
-                          <div className="mt-1 space-y-1 text-xs">
-                            <div className="flex items-center gap-1.5">
-                              <BadgeA /> <span>{t2.playerA}</span>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              <BadgeB /> <span>{t2.playerB}</span>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {/* Primary Action Button */}
+                  <button
+                    type="button"
+                    onClick={handleGenerateSchedule}
+                    disabled={!isCombinationValid}
+                    className={`w-full py-3.5 px-5 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all ${
+                      isCombinationValid
+                        ? 'bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 shadow-lg shadow-emerald-950/60 cursor-pointer'
+                        : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                    }`}
+                  >
+                    <Shuffle className="w-4 h-4 stroke-[2.5]" />
+                    <span>
+                      {elimMatches.length > 0
+                        ? 'Regenerate Elimination Schedule'
+                        : 'Generate Unique Doubles Schedule'}
+                    </span>
+                  </button>
                 </div>
               </div>
 
-              {/* Standings */}
-              <div className="xl:col-span-5 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
-                <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-900/40">
-                  <h3 className="font-bold text-sm sm:text-base">Qualifying Standings</h3>
-                  <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-400">
-                    {Math.min(playoffSize, teams.length) === teams.length
-                      ? `All ${teams.length} Advance`
-                      : `Top ${Math.min(playoffSize, teams.length)} Advance`}
+              {/* Format Rules Summary Card */}
+              <div className="bg-slate-900/60 border border-slate-800/80 rounded-2xl p-5 text-xs text-slate-400 space-y-2.5">
+                <h3 className="text-sm font-bold text-slate-200 flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                  Tournament Format Blueprint
+                </h3>
+                <ul className="space-y-1.5 list-disc list-inside text-slate-400">
+                  <li>
+                    <strong className="text-slate-200">Elimination:</strong> Individual rotating
+                    partners; zero repeat partners &amp; zero repeat opponents enforced.
+                  </li>
+                  <li>
+                    <strong className="text-slate-200">Semifinals (Top 8):</strong>
+                    <br />
+                    <span className="ml-4 text-slate-300">
+                      • G1: Rank 1(A) &amp; Rank 2(B) vs Rank 7(A) &amp; Rank 8(B)
+                    </span>
+                    <br />
+                    <span className="ml-4 text-slate-300">
+                      • G2: Rank 4(A) &amp; Rank 3(B) vs Rank 6(A) &amp; Rank 5(B)
+                    </span>
+                  </li>
+                  <li>
+                    <strong className="text-slate-200">Championship:</strong> G1 Winner(A) &amp; G2
+                    Winner(A) vs G1 Winner(B) &amp; G2 Winner(B).
+                  </li>
+                </ul>
+              </div>
+            </div>
+
+            {/* Right Column: Player Roster Editor */}
+            <div className="lg:col-span-7">
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl">
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+                  <div>
+                    <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                      <Users className="w-5 h-5 text-emerald-400" />
+                      Player Roster ({players.length})
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Customize individual participant names or paste a bulk roster.
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleFillSampleNames}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 flex items-center gap-1.5 transition-colors"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                      Fill Sample Names
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBulkText(players.map((p) => p.name).join('\n'));
+                        setBulkInputOpen(!bulkInputOpen);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 flex items-center gap-1.5 transition-colors"
+                    >
+                      <UserPlus className="w-3.5 h-3.5 text-sky-400" />
+                      {bulkInputOpen ? 'Close Bulk Editor' : 'Bulk Edit / Paste'}
+                    </button>
+                  </div>
+                </div>
+
+                {bulkInputOpen ? (
+                  <div className="space-y-3">
+                    <p className="text-xs text-slate-400">
+                      Paste 8 to 32 player names (one per line or comma-separated). Player count will
+                      update automatically.
+                    </p>
+                    <textarea
+                      rows={12}
+                      value={bulkText}
+                      onChange={(e) => setBulkText(e.target.value)}
+                      placeholder="Enter player names, one per line..."
+                      className="w-full p-3.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white font-mono focus:outline-none focus:border-emerald-500"
+                    />
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setBulkInputOpen(false)}
+                        className="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 text-xs font-semibold hover:bg-slate-700"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleApplyBulkNames}
+                        className="px-4 py-2 rounded-lg bg-emerald-500 text-slate-950 text-xs font-bold hover:bg-emerald-400"
+                      >
+                        Apply Roster
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[540px] overflow-y-auto pr-1">
+                    {players.map((player, index) => (
+                      <div
+                        key={player.id}
+                        className="flex items-center gap-2.5 bg-slate-950/90 border border-slate-800/90 rounded-xl px-3 py-2 focus-within:border-emerald-500/60 transition-colors"
+                      >
+                        <span className="w-6 h-6 rounded-md bg-slate-800 text-slate-400 font-mono text-xs font-bold flex items-center justify-center shrink-0">
+                          {index + 1}
+                        </span>
+                        <input
+                          type="text"
+                          value={player.name}
+                          onChange={(e) => handlePlayerNameChange(player.id, e.target.value)}
+                          placeholder={`Player ${index + 1}`}
+                          className="w-full bg-transparent text-sm text-white focus:outline-none"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== TAB 2: ELIMINATION ROUND ==================== */}
+        {activeTab === 'elimination' && (
+          <div className="space-y-6">
+            {/* Top Status & Action Bar */}
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-lg font-bold text-white">
+                    Elimination Round Schedule
+                  </h2>
+                  {scheduleStats && (
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold border ${
+                        scheduleStats.repeatedPartners === 0 &&
+                        scheduleStats.repeatedOpponents === 0
+                          ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                          : 'bg-sky-500/10 text-sky-300 border-sky-500/30'
+                      }`}
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      {scheduleStats.repeatedPartners} repeated partners,{' '}
+                      {scheduleStats.repeatedOpponents} repeated opponents
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-400">
+                  {players.length} Players • {gamesPerPlayer} Games Each • {elimMatches.length}{' '}
+                  Total Matches across {scheduleStats?.totalRounds || 1} Rounds ({courtsCount}{' '}
+                  {courtsCount === 1 ? 'Court' : 'Courts'})
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleSimulateElimScores}
+                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 flex items-center gap-1.5 transition-colors"
+                >
+                  <Zap className="w-3.5 h-3.5 text-amber-400" />
+                  Auto-Fill Scores
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClearElimScores}
+                  className="px-3 py-2 rounded-xl bg-slate-800/70 hover:bg-slate-800 text-slate-400 hover:text-slate-200 text-xs font-medium border border-slate-800 transition-colors"
+                >
+                  Clear Scores
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAdvanceToSemifinals}
+                  className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 text-xs sm:text-sm font-bold flex items-center gap-1.5 shadow-lg shadow-emerald-950/50 transition-all"
+                >
+                  <span>Advance Top 8 to Semifinals</span>
+                  <ChevronRight className="w-4 h-4 stroke-[2.5]" />
+                </button>
+              </div>
+            </div>
+
+            {/* Split Grid: Match Schedule (Left 7 cols) + Live Standings (Right 5 cols) */}
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+              {/* Match Schedule by Round */}
+              <div className="xl:col-span-7 space-y-6">
+                {matchesByRound.map(([roundNum, roundMatches]) => (
+                  <div
+                    key={roundNum}
+                    className="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-hidden"
+                  >
+                    <div className="bg-slate-800/60 px-4 py-2.5 border-b border-slate-800 flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <Calendar className="w-4 h-4 text-emerald-400" />
+                        <span className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                          Round {roundNum}
+                        </span>
+                      </div>
+                      <span className="text-xs text-slate-400">
+                        {roundMatches.length} {roundMatches.length === 1 ? 'Match' : 'Matches'}
+                      </span>
+                    </div>
+
+                    <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                      {roundMatches.map((match) => {
+                        const s1 = match.score1 === '' ? null : Number(match.score1);
+                        const s2 = match.score2 === '' ? null : Number(match.score2);
+                        const isDecided = s1 !== null && s2 !== null && s1 !== s2;
+                        const t1Won = isDecided && s1 > s2;
+                        const t2Won = isDecided && s2 > s1;
+
+                        const p1A = playerMap[match.team1[0]]?.name || 'Player';
+                        const p1B = playerMap[match.team1[1]]?.name || 'Player';
+                        const p2A = playerMap[match.team2[0]]?.name || 'Player';
+                        const p2B = playerMap[match.team2[1]]?.name || 'Player';
+
+                        return (
+                          <div
+                            key={match.id}
+                            className={`rounded-xl border p-3.5 transition-all ${
+                              isDecided
+                                ? 'bg-slate-950/70 border-slate-800'
+                                : 'bg-slate-950 border-slate-800/90 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between text-[11px] text-slate-400 mb-2.5">
+                              <span className="font-mono font-semibold text-slate-300">
+                                Match #{match.matchNumber}
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-amber-300/90 font-medium">
+                                Court {match.court}
+                              </span>
+                            </div>
+
+                            {/* Team 1 Row */}
+                            <div
+                              className={`flex items-center justify-between gap-2 p-2 rounded-lg mb-1.5 ${
+                                t1Won
+                                  ? 'bg-emerald-500/10 border border-emerald-500/30'
+                                  : 'bg-slate-900/90 border border-transparent'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="text-xs font-semibold text-slate-100 truncate">
+                                  {p1A}
+                                </div>
+                                <div className="text-xs font-semibold text-slate-300 truncate">
+                                  {p1B}
+                                </div>
+                              </div>
+                              <input
+                                type="number"
+                                min={0}
+                                max={99}
+                                placeholder="-"
+                                value={match.score1}
+                                onChange={(e) =>
+                                  handleElimScoreChange(match.id, 'score1', e.target.value)
+                                }
+                                className={`w-12 h-10 rounded-lg text-center font-mono font-bold text-base focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
+                                  t1Won
+                                    ? 'bg-emerald-500 text-slate-950'
+                                    : 'bg-slate-800 text-white border border-slate-700'
+                                }`}
+                              />
+                            </div>
+
+                            {/* Team 2 Row */}
+                            <div
+                              className={`flex items-center justify-between gap-2 p-2 rounded-lg ${
+                                t2Won
+                                  ? 'bg-emerald-500/10 border border-emerald-500/30'
+                                  : 'bg-slate-900/90 border border-transparent'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="text-xs font-semibold text-slate-100 truncate">
+                                  {p2A}
+                                </div>
+                                <div className="text-xs font-semibold text-slate-300 truncate">
+                                  {p2B}
+                                </div>
+                              </div>
+                              <input
+                                type="number"
+                                min={0}
+                                max={99}
+                                placeholder="-"
+                                value={match.score2}
+                                onChange={(e) =>
+                                  handleElimScoreChange(match.id, 'score2', e.target.value)
+                                }
+                                className={`w-12 h-10 rounded-lg text-center font-mono font-bold text-base focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
+                                  t2Won
+                                    ? 'bg-emerald-500 text-slate-950'
+                                    : 'bg-slate-800 text-white border border-slate-700'
+                                }`}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Real-Time Individual Leaderboard */}
+              <div className="xl:col-span-5 xl:sticky xl:top-24 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+                <div className="p-4 border-b border-slate-800 flex items-center justify-between">
+                  <div>
+                    <h3 className="text-base font-bold text-white flex items-center gap-2">
+                      <Trophy className="w-4 h-4 text-amber-400" />
+                      Individual Standings
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Top 8 qualify • Tie-breaker: Wins → Diff (+/-) → PF
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300">
+                    {completedElimCount}/{elimMatches.length} Done
                   </span>
                 </div>
+
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="border-b border-slate-100 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-400">
-                        <th className="py-3 pl-4 pr-2">#</th>
-                        <th className="py-3 px-2">Team</th>
-                        <th className="py-3 px-2 text-center">W</th>
-                        <th className="py-3 px-2 text-center">L</th>
-                        <th className="py-3 px-2 text-center">Diff</th>
-                        <th className="py-3 pl-2 pr-4 text-center">PF</th>
+                      <tr className="border-b border-slate-800 bg-slate-950/60 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        <th className="py-2.5 pl-3.5 pr-2">Rank</th>
+                        <th className="py-2.5 px-2">Player</th>
+                        <th className="py-2.5 px-2 text-center">W-L</th>
+                        <th className="py-2.5 px-2 text-center">Diff</th>
+                        <th className="py-2.5 px-2 text-center">PF</th>
+                        <th className="py-2.5 pl-2 pr-3.5 text-right">Win%</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60 text-sm">
-                      {ladderStandings.map((team, idx) => {
-                        const qualifies = idx < Math.min(playoffSize, teams.length);
+                    <tbody className="divide-y divide-slate-800/60 text-xs">
+                      {standings.map((row) => {
+                        const isTop8 = row.rank <= 8;
                         return (
-                          <tr key={team.id} className={qualifies ? 'bg-blue-50/60 dark:bg-blue-950/25' : ''}>
-                            <td className="py-3 pl-4 pr-2 font-mono font-bold">
-                              <span className={`inline-flex items-center justify-center w-6 h-6 rounded-full text-xs ${
-                                qualifies ? 'bg-blue-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-500'
-                              }`}>
-                                {idx + 1}
+                          <tr
+                            key={row.id}
+                            className={`transition-colors ${
+                              isTop8
+                                ? 'bg-emerald-950/20 hover:bg-emerald-950/35'
+                                : 'hover:bg-slate-800/40 text-slate-400'
+                            }`}
+                          >
+                            <td className="py-2.5 pl-3.5 pr-2 font-mono font-bold">
+                              <span
+                                className={`inline-flex items-center justify-center w-6 h-6 rounded-md text-xs ${
+                                  row.rank === 1
+                                    ? 'bg-amber-400 text-slate-950'
+                                    : row.rank === 2
+                                    ? 'bg-slate-300 text-slate-950'
+                                    : row.rank === 3
+                                    ? 'bg-amber-700 text-white'
+                                    : isTop8
+                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                    : 'bg-slate-800/80 text-slate-500'
+                                }`}
+                              >
+                                {row.rank}
                               </span>
                             </td>
-                            <td className="py-3 px-2">
-                              <div className="font-bold">{team.name}</div>
-                              <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1 mt-0.5">
-                                <span>{team.playerA}</span> • <span>{team.playerB}</span>
+                            <td className="py-2.5 px-2">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className={`font-semibold truncate max-w-[130px] sm:max-w-[160px] ${
+                                    isTop8 ? 'text-white' : 'text-slate-300'
+                                  }`}
+                                >
+                                  {row.name}
+                                </span>
+                                {isTop8 && (
+                                  <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
+                                    Q
+                                  </span>
+                                )}
                               </div>
                             </td>
-                            <td className="py-3 px-2 text-center font-bold">{team.wins}</td>
-                            <td className="py-3 px-2 text-center font-bold text-slate-500 dark:text-slate-400">{team.losses}</td>
-                            <td className={`py-3 px-2 text-center font-mono text-xs font-semibold ${
-                              team.diff > 0 ? 'text-emerald-600' : team.diff < 0 ? 'text-rose-600' : 'text-slate-500'
-                            }`}>
-                              {team.diff > 0 ? `+${team.diff}` : team.diff}
+                            <td className="py-2.5 px-2 text-center font-mono font-semibold text-slate-200">
+                              {row.wins}-{row.losses}
                             </td>
-                            <td className="py-3 pl-2 pr-4 text-center font-mono text-xs text-slate-500">{team.pf}</td>
+                            <td
+                              className={`py-2.5 px-2 text-center font-mono font-semibold ${
+                                row.diff > 0
+                                  ? 'text-emerald-400'
+                                  : row.diff < 0
+                                  ? 'text-rose-400'
+                                  : 'text-slate-400'
+                              }`}
+                            >
+                              {row.diff > 0 ? `+${row.diff}` : row.diff}
+                            </td>
+                            <td className="py-2.5 px-2 text-center font-mono text-slate-300">
+                              {row.pf}
+                            </td>
+                            <td className="py-2.5 pl-2 pr-3.5 text-right font-mono text-slate-300">
+                              {row.winPct}%
+                            </td>
                           </tr>
                         );
                       })}
@@ -2102,603 +1506,410 @@ export default function App() {
           </div>
         )}
 
-        {/* ===================================================================== */}
-        {/* STAGE 2: PLAYOFFS & SEMIS                                             */}
-        {/* ===================================================================== */}
-        {stage === 'playoffs' && (
-          <div className="space-y-8">
-            {/* Mode A: Randomized Playoff Rounds (< 8 Teams, including 14 Players / 7 Teams) */}
-            {playoffRoundTeams.length > 0 && (
-              <>
-                <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-5 sm:p-6 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                  <div>
-                    <h2 className="text-xl font-bold flex items-center gap-2">
-                      <Swords className="w-5 h-5 text-blue-600" />
-                      <span>
-                        Stage 2: Playoff Rounds ({playoffRoundTeams.length} Teams • {playoffRoundMatches.length} Randomized {playoffRoundMatches.length === 1 ? 'Round' : 'Rounds'})
-                      </span>
-                    </h2>
-                    <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                      Each round pairs teams randomly (Best of {playoffBestOf} per pair).{' '}
-                      {playoffRoundTeams.length >= 4
-                        ? 'Top 4 teams in Playoff Standings proceed to Semifinals.'
-                        : 'Top 2 teams in Playoff Standings proceed to the Championship.'}
-                    </p>
-                  </div>
+        {/* ==================== TAB 3: SEMIFINALS (TOP 8 CROSSOVER) ==================== */}
+        {activeTab === 'semifinals' && semifinalMatchups && (
+          <div className="space-y-6">
+            {/* Semifinals Header Banner */}
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2.5">
+                  <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                    TOP 8 KNOCKOUT
+                  </span>
+                  <h2 className="text-xl font-bold text-white">Semifinals Crossover</h2>
+                </div>
+                <p className="text-xs text-slate-400 mt-1">
+                  Top 8 individuals are paired with (A) &amp; (B) designations. Winners of G1 and G2
+                  advance to the cross-paired Championship match.
+                </p>
+              </div>
 
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <button
-                      onClick={randomizeAllPlayoffRounds}
-                      className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-sm font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 transition cursor-pointer"
-                    >
-                      <Shuffle className="w-4 h-4 text-blue-600" />
-                      <span>Re-Randomize All</span>
-                    </button>
-                    <button
-                      onClick={simulateAllPlayoffRounds}
-                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 transition cursor-pointer"
-                    >
-                      <Play className="w-4 h-4 text-emerald-600" />
-                      <span>Simulate All Rounds</span>
-                    </button>
-                    {canBuildSemisFromRounds && (
-                      <button
-                        onClick={generateSemifinals}
-                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/25 transition cursor-pointer"
+              <div className="flex items-center gap-3">
+                {!semifinalLockedSeeds && (
+                  <button
+                    type="button"
+                    onClick={handleAdvanceToSemifinals}
+                    className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-emerald-300 text-xs font-semibold border border-emerald-500/30"
+                  >
+                    Lock Current Top 8 Seeds
+                  </button>
+                )}
+                {semifinalMatchups.g1.winner && semifinalMatchups.g2.winner && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('championship')}
+                    className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 hover:from-amber-300 hover:to-orange-400 text-slate-950 text-xs sm:text-sm font-bold flex items-center gap-1.5 shadow-lg shadow-amber-950/50"
+                  >
+                    <span>Proceed to Championship</span>
+                    <ChevronRight className="w-4 h-4 stroke-[2.5]" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Two Semifinal Court Cards */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {[
+                {
+                  key: 'g1',
+                  title: 'Semifinal G1',
+                  subtitle: 'Rank 1(A) & Rank 2(B) vs Rank 7(A) & Rank 8(B)',
+                  match: semifinalMatchups.g1,
+                  scores: sfScores.g1,
+                },
+                {
+                  key: 'g2',
+                  title: 'Semifinal G2',
+                  subtitle: 'Rank 4(A) & Rank 3(B) vs Rank 6(A) & Rank 5(B)',
+                  match: semifinalMatchups.g2,
+                  scores: sfScores.g2,
+                },
+              ].map((sf) => {
+                const t1Won = sf.match.winner?.team === 1;
+                const t2Won = sf.match.winner?.team === 2;
+
+                return (
+                  <div
+                    key={sf.key}
+                    className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl"
+                  >
+                    <div className="bg-gradient-to-r from-slate-800/90 to-slate-900 px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
+                      <div>
+                        <h3 className="text-base font-bold text-white flex items-center gap-2">
+                          <Swords className="w-4 h-4 text-amber-400" />
+                          {sf.title}
+                        </h3>
+                        <p className="text-xs text-slate-400">{sf.subtitle}</p>
+                      </div>
+                      {sf.match.winner && (
+                        <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                          Winners Decided
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="p-5 space-y-4">
+                      {/* Pair 1 */}
+                      <div
+                        className={`p-4 rounded-xl border transition-all ${
+                          t1Won
+                            ? 'bg-emerald-950/30 border-emerald-500/50 shadow-md shadow-emerald-950/30'
+                            : 'bg-slate-950 border-slate-800'
+                        }`}
                       >
-                        <ArrowLeftRight className="w-4 h-4" />
-                        <span>Top 4 ➔ Semifinals</span>
-                      </button>
-                    )}
-                    {canGoStraightToChampionshipFromRounds && (
-                      <button
-                        onClick={proceedToChampionshipFromTop2Rounds}
-                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/25 transition cursor-pointer"
-                      >
-                        <span>Top 2 ➔ Championship</span>
-                        <ChevronRight className="w-4 h-4" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-                  {/* Randomized Rounds & Matches */}
-                  <div className="xl:col-span-7 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
-                    <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/50 dark:bg-slate-900/40">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        {playoffRoundMatches.map((rObj, idx) => {
-                          const rNum = idx + 1;
-                          return (
-                            <button
-                              key={rNum}
-                              onClick={() => setActivePlayoffRoundTab(rNum)}
-                              className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition cursor-pointer ${
-                                activePlayoffRoundTab === rNum
-                                  ? 'bg-blue-600 text-white'
-                                  : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
-                              }`}
-                            >
-                              Round {rNum}
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        <button
-                          onClick={() => randomizeSinglePlayoffRound(activePlayoffRoundTab - 1)}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 cursor-pointer"
-                        >
-                          <Shuffle className="w-3.5 h-3.5" />
-                          <span>Shuffle R{activePlayoffRoundTab}</span>
-                        </button>
-                        <button
-                          onClick={() => simulateSinglePlayoffRound(activePlayoffRoundTab - 1)}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 cursor-pointer"
-                        >
-                          <Play className="w-3.5 h-3.5" />
-                          <span>Sim R{activePlayoffRoundTab}</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="p-4 sm:p-5 space-y-3">
-                      {playoffRoundMatches[activePlayoffRoundTab - 1]?.byeTeamId &&
-                        playoffRoundTeamMap[playoffRoundMatches[activePlayoffRoundTab - 1].byeTeamId] && (
-                          <div className="px-3.5 py-2 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200/80 dark:border-sky-800/60 text-xs font-semibold text-sky-800 dark:text-sky-200">
-                            Playoff Round {activePlayoffRoundTab} Bye:{' '}
-                            {playoffRoundTeamMap[playoffRoundMatches[activePlayoffRoundTab - 1].byeTeamId].name} (
-                            {playoffRoundTeamMap[playoffRoundMatches[activePlayoffRoundTab - 1].byeTeamId].playerA} &{' '}
-                            {playoffRoundTeamMap[playoffRoundMatches[activePlayoffRoundTab - 1].byeTeamId].playerB})
-                          </div>
-                        )}
-
-                      {(playoffRoundMatches[activePlayoffRoundTab - 1]?.matches || []).map((match, mIdx) => {
-                        const t1 = playoffRoundTeamMap[match.team1Id];
-                        const t2 = playoffRoundTeamMap[match.team2Id];
-                        if (!t1 || !t2) return null;
-                        const evalRes = evaluateSeries(match.games);
-
-                        return (
-                          <div
-                            key={match.id}
-                            className="p-4 rounded-2xl border border-slate-200/70 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-800/30 space-y-3"
-                          >
-                            <div className="flex items-center justify-between text-xs font-bold text-slate-500">
-                              <span>Pair #{mIdx + 1} • Best of {match.games.length}</span>
-                              <span>
-                                Series: {evalRes.t1Wins} - {evalRes.t2Wins}
-                              </span>
-                            </div>
-
-                            <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
-                              <div className={`flex-1 w-full sm:w-auto text-left sm:text-right ${evalRes.winnerSide === 'team1' ? 'font-bold text-emerald-600 dark:text-emerald-400' : ''}`}>
-                                <div className="text-sm font-bold">{t1.name}</div>
-                                <div className="mt-1 space-y-1 text-xs">
-                                  <div className="flex items-center sm:justify-end gap-1.5"><span>{t1.playerA}</span> <BadgeA /></div>
-                                  <div className="flex items-center sm:justify-end gap-1.5"><span>{t1.playerB}</span> <BadgeB /></div>
-                                </div>
-                              </div>
-
-                              <div className="space-y-2 shrink-0">
-                                {match.games.map((g, gIdx) => (
-                                  <div key={g.id} className="flex items-center gap-2">
-                                    {match.games.length > 1 && (
-                                      <span className="text-[10px] font-bold text-slate-400 w-7">G{g.gameNumber}</span>
-                                    )}
-                                    <input
-                                      type="text"
-                                      inputMode="numeric"
-                                      maxLength={3}
-                                      value={g.score1}
-                                      onChange={(e) => handlePlayoffRoundGameScore(activePlayoffRoundTab - 1, mIdx, gIdx, 'score1', e.target.value)}
-                                      placeholder="0"
-                                      className="w-12 h-10 text-center font-bold text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                                    />
-                                    <span className="text-[11px] font-extrabold text-slate-400">VS</span>
-                                    <input
-                                      type="text"
-                                      inputMode="numeric"
-                                      maxLength={3}
-                                      value={g.score2}
-                                      onChange={(e) => handlePlayoffRoundGameScore(activePlayoffRoundTab - 1, mIdx, gIdx, 'score2', e.target.value)}
-                                      placeholder="0"
-                                      className="w-12 h-10 text-center font-bold text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                                    />
-                                  </div>
-                                ))}
-                              </div>
-
-                              <div className={`flex-1 w-full sm:w-auto text-left ${evalRes.winnerSide === 'team2' ? 'font-bold text-emerald-600 dark:text-emerald-400' : ''}`}>
-                                <div className="text-sm font-bold">{t2.name}</div>
-                                <div className="mt-1 space-y-1 text-xs">
-                                  <div className="flex items-center gap-1.5"><BadgeA /> <span>{t2.playerA}</span></div>
-                                  <div className="flex items-center gap-1.5"><BadgeB /> <span>{t2.playerB}</span></div>
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Playoff Rounds Standings */}
-                  <div className="xl:col-span-5 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-xs overflow-hidden">
-                    <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-900/40">
-                      <h3 className="font-bold text-sm sm:text-base">Playoff Rounds Standings</h3>
-                      <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-400">
-                        {playoffRoundTeams.length >= 4 ? 'Top 4 to Semis' : 'Top 2 to Final'}
-                      </span>
-                    </div>
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left border-collapse">
-                        <thead>
-                      <tr className="border-b border-slate-100 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-400">
-                        <th className="py-3 pl-4 pr-2">#</th>
-                        <th className="py-3 px-2">Team</th>
-                        <th className="py-3 px-2 text-center">W</th>
-                        <th className="py-3 px-2 text-center">L</th>
-                        <th className="py-3 pl-2 pr-4 text-center">Diff</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60 text-sm">
-                      {playoffRoundStandings.map((st, idx) => {
-                        const advances = playoffRoundTeams.length >= 4 ? idx < 4 : idx < 2;
-                        return (
-                          <tr key={st.id} className={advances ? 'bg-blue-50/60 dark:bg-blue-950/25' : ''}>
-                            <td className="py-3 pl-4 pr-2 font-mono font-bold">
-                              <span className={`inline-flex items-center justify-center w-6 h-6 rounded-full text-xs ${
-                                advances ? 'bg-blue-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-500'
-                              }`}>
-                                {idx + 1}
-                              </span>
-                            </td>
-                            <td className="py-3 px-2">
-                              <div className="font-bold">{st.name}</div>
-                              <div className="text-xs text-slate-500 truncate">{st.playerA} & {st.playerB}</div>
-                            </td>
-                            <td className="py-3 px-2 text-center font-bold">{st.seriesWins}</td>
-                            <td className="py-3 px-2 text-center font-bold text-slate-500 dark:text-slate-400">{st.seriesLosses}</td>
-                            <td className={`py-3 pl-2 pr-4 text-center font-mono text-xs font-semibold ${
-                              st.diff > 0 ? 'text-emerald-600' : st.diff < 0 ? 'text-rose-600' : 'text-slate-500'
-                            }`}>
-                              {st.diff > 0 ? `+${st.diff}` : st.diff}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                      </table>
-                    </div>
-                  </div>
-                </div>
-              </>
-            )}
-
-            {/* Mode B: 8-Team Playoff Bracket */}
-            {playoffTeams.length === 8 && (
-              <>
-                <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-5 sm:p-6 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                  <div>
-                    <h2 className="text-xl font-bold flex items-center gap-2">
-                      <Swords className="w-5 h-5 text-blue-600" />
-                      <span>Stage 2A: 8-Team Playoffs (Best of {playoffBestOf})</span>
-                    </h2>
-                    <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                      Partners swapped between adjacent ranks (1↔2, 3↔4, 5↔6, 7↔8) with repeat-partnership protection.
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <button
-                      onClick={simulateAllPlayoffSeries}
-                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 transition cursor-pointer"
-                    >
-                      <Play className="w-4 h-4 text-emerald-600" />
-                      <span>Simulate 4 Playoff Series</span>
-                    </button>
-                    <button
-                      onClick={generateSemifinals}
-                      disabled={rankedPlayoffWinners.length < 4}
-                      className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold transition cursor-pointer ${
-                        rankedPlayoffWinners.length === 4
-                          ? 'bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/25'
-                          : 'bg-slate-200 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
-                      }`}
-                    >
-                      <ArrowLeftRight className="w-4 h-4" />
-                      <span>Build Semifinals</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-                  <div className="xl:col-span-7 space-y-3.5">
-                    {playoffMatches.map((m, idx) => {
-                      const t1 = playoffTeamMap[m.team1Id];
-                      const t2 = playoffTeamMap[m.team2Id];
-                      if (!t1 || !t2) return null;
-                      const evalRes = evaluateSeries(m.games);
-
-                      return (
-                        <div key={m.id} className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-xs space-y-3">
-                          <div className="flex items-center justify-between text-xs font-extrabold uppercase tracking-wider text-slate-400">
-                            <span>{m.label}</span>
-                            <span>Series {evalRes.t1Wins} - {evalRes.t2Wins}</span>
-                          </div>
-                          <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
-                            <div className={`flex-1 w-full sm:w-auto text-left sm:text-right ${evalRes.winnerSide === 'team1' ? 'text-emerald-600 dark:text-emerald-400 font-bold' : ''}`}>
-                              <div className="text-sm font-bold">{t1.name}</div>
-                              <div className="text-xs mt-1 space-y-1">
-                                <div className="flex items-center sm:justify-end gap-1.5"><span>{t1.playerA}</span> <BadgeA /></div>
-                                <div className="flex items-center sm:justify-end gap-1.5"><span>{t1.playerB}</span> <BadgeB /></div>
-                              </div>
-                            </div>
-
-                            <div className="space-y-2 shrink-0">
-                              {m.games.map((g, gIdx) => (
-                                <div key={g.id} className="flex items-center gap-2">
-                                  {m.games.length > 1 && (
-                                    <span className="text-[10px] font-bold text-slate-400 w-7">G{g.gameNumber}</span>
-                                  )}
-                                  <input
-                                    type="text"
-                                    inputMode="numeric"
-                                    maxLength={3}
-                                    value={g.score1}
-                                    onChange={(e) => handlePlayoffGameScoreChange(idx, gIdx, 'score1', e.target.value)}
-                                    placeholder="0"
-                                    className="w-12 h-10 text-center font-bold text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-                                  />
-                                  <span className="text-[11px] font-extrabold text-slate-400">VS</span>
-                                  <input
-                                    type="text"
-                                    inputMode="numeric"
-                                    maxLength={3}
-                                    value={g.score2}
-                                    onChange={(e) => handlePlayoffGameScoreChange(idx, gIdx, 'score2', e.target.value)}
-                                    placeholder="0"
-                                    className="w-12 h-10 text-center font-bold text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
-                                  />
-                                </div>
-                              ))}
-                            </div>
-
-                            <div className={`flex-1 w-full sm:w-auto text-left ${evalRes.winnerSide === 'team2' ? 'text-emerald-600 dark:text-emerald-400 font-bold' : ''}`}>
-                              <div className="text-sm font-bold">{t2.name}</div>
-                              <div className="text-xs mt-1 space-y-1">
-                                <div className="flex items-center gap-1.5"><BadgeA /> <span>{t2.playerA}</span></div>
-                                <div className="flex items-center gap-1.5"><BadgeB /> <span>{t2.playerB}</span></div>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  <div className="xl:col-span-5 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-5 shadow-xs">
-                    <h3 className="font-bold text-base mb-1">Playoff Winners Ranked by Point Diff</h3>
-                    <p className="text-xs text-slate-500 mb-4">
-                      Top 4 playoff winners advance to Semifinals after repeat-checked adjacent partner swap.
-                    </p>
-                    {rankedPlayoffWinners.length < 4 ? (
-                      <div className="p-6 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 text-center text-sm text-slate-400">
-                        Complete all 4 playoff series to rank winners.
-                      </div>
-                    ) : (
-                      <div className="space-y-3">
-                        {rankedPlayoffWinners.map((w) => (
-                          <div key={w.id} className="p-3.5 rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/40 dark:bg-blue-950/20 flex items-center justify-between gap-3">
-                            <div className="min-w-0">
-                              <div className="font-bold text-sm truncate">{w.winnerLabel} ({w.name})</div>
-                              <div className="text-xs text-slate-600 dark:text-slate-300 mt-1 truncate">{w.playerA} & {w.playerB}</div>
-                            </div>
-                            <div className="text-right shrink-0 font-mono font-extrabold text-sm text-emerald-600 dark:text-emerald-400">
-                              {w.pointDiff > 0 ? `+${w.pointDiff}` : w.pointDiff} Diff
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </>
-            )}
-
-            {/* ================================================================= */}
-            {/* SEMIFINALS SECTION (SHARED BY TOP-4 ROUNDS & 8-TEAM BRACKET)      */}
-            {/* ================================================================= */}
-            {semiMatches.length > 0 && (
-              <div className="bg-white dark:bg-slate-900 rounded-3xl border border-blue-200 dark:border-blue-900/70 p-5 sm:p-6 shadow-xs space-y-5">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
-                  <div>
-                    <h3 className="text-lg font-bold flex items-center gap-2">
-                      <Swords className="w-5 h-5 text-blue-600" />
-                      <span>Semifinals — Best of {playoffBestOf} (Top 4 Advancing)</span>
-                    </h3>
-                    <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-                      Adjacent winner partners swapped (1↔2, 3↔4) with repeat-partnership protection.
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <button
-                      onClick={simulateAllSemifinals}
-                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 transition cursor-pointer"
-                    >
-                      <Play className="w-4 h-4 text-emerald-600" />
-                      <span>Simulate Semis</span>
-                    </button>
-                    <button
-                      onClick={proceedToChampionshipFromSemis}
-                      disabled={semifinalWinners.length < 2}
-                      className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold transition cursor-pointer ${
-                        semifinalWinners.length === 2
-                          ? 'bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/25'
-                          : 'bg-slate-200 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
-                      }`}
-                    >
-                      <span>Swap Winners & Championship</span>
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                  {semiMatches.map((sm, idx) => {
-                    const evalRes = evaluateSeries(sm.games);
-                    return (
-                      <div key={sm.id} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 space-y-3">
-                        <div className="flex items-center justify-between text-xs font-extrabold uppercase tracking-wider text-blue-600 dark:text-blue-400">
-                          <span>{sm.label}</span>
-                          <span>Series {evalRes.t1Wins} - {evalRes.t2Wins}</span>
-                        </div>
                         <div className="flex items-center justify-between gap-3">
-                          <div className={`flex-1 min-w-0 ${evalRes.winnerSide === 'team1' ? 'text-emerald-600 dark:text-emerald-400 font-bold' : ''}`}>
-                            <div className="text-sm font-bold truncate">{sm.team1.name}</div>
-                            {sm.team1.swapNote && <div className="mt-1"><AltSwapBadge note={sm.team1.swapNote} /></div>}
-                            <div className="mt-1 space-y-1 text-xs">
-                              <div className="flex items-center gap-1.5"><BadgeA /> <span className="truncate">{sm.team1.playerA}</span></div>
-                              <div className="flex items-center gap-1.5"><BadgeB /> <span className="truncate">{sm.team1.playerB}</span></div>
-                            </div>
-                          </div>
-
-                          <div className="space-y-1.5 shrink-0">
-                            {sm.games.map((g, gIdx) => (
-                              <div key={g.id} className="flex items-center gap-1.5">
-                                {sm.games.length > 1 && <span className="text-[10px] font-bold text-slate-400 w-6">G{g.gameNumber}</span>}
-                                <input
-                                  type="text"
-                                  inputMode="numeric"
-                                  maxLength={3}
-                                  value={g.score1}
-                                  onChange={(e) => handleSemiGameScoreChange(idx, gIdx, 'score1', e.target.value)}
-                                  placeholder="0"
-                                  className="w-12 h-9 text-center text-sm font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                                />
-                                <span className="text-[10px] font-bold text-slate-400">VS</span>
-                                <input
-                                  type="text"
-                                  inputMode="numeric"
-                                  maxLength={3}
-                                  value={g.score2}
-                                  onChange={(e) => handleSemiGameScoreChange(idx, gIdx, 'score2', e.target.value)}
-                                  placeholder="0"
-                                  className="w-12 h-9 text-center text-sm font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                                />
+                          <div className="space-y-2 flex-1">
+                            {sf.match.team1.map((player) => (
+                              <div key={player.id} className="flex items-center gap-2.5">
+                                <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-xs font-bold">
+                                  #{player.rank}
+                                </span>
+                                <span className="font-semibold text-sm text-white">
+                                  {player.name}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded text-xs font-extrabold ${
+                                    player.role === 'A'
+                                      ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                                      : 'bg-purple-500/20 text-purple-300 border border-purple-500/40'
+                                  }`}
+                                >
+                                  ({player.role})
+                                </span>
                               </div>
                             ))}
                           </div>
 
-                          <div className={`flex-1 text-right min-w-0 ${evalRes.winnerSide === 'team2' ? 'text-emerald-600 dark:text-emerald-400 font-bold' : ''}`}>
-                            <div className="text-sm font-bold truncate">{sm.team2.name}</div>
-                            {sm.team2.swapNote && <div className="mt-1 flex justify-end"><AltSwapBadge note={sm.team2.swapNote} /></div>}
-                            <div className="mt-1 space-y-1 text-xs">
-                              <div className="flex items-center justify-end gap-1.5"><span className="truncate">{sm.team2.playerA}</span> <BadgeA /></div>
-                              <div className="flex items-center justify-end gap-1.5"><span className="truncate">{sm.team2.playerB}</span> <BadgeB /></div>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* ===================================================================== */}
-        {/* STAGE 3: CHAMPIONSHIP                                                 */}
-        {/* ===================================================================== */}
-        {stage === 'championship' && championshipTeams && (
-          <div className="space-y-6">
-            <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-5 sm:p-6 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-              <div>
-                <h2 className="text-xl font-bold flex items-center gap-2">
-                  <Trophy className="w-6 h-6 text-blue-600" />
-                  <span>Stage 3: Championship — Best of {bestOfCount}</span>
-                </h2>
-                <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  First to {championshipSummary?.winsNeeded} game win(s) claims the title.
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2.5">
-                <select
-                  value={bestOfCount}
-                  onChange={(e) => {
-                    const nextBo = parseInt(e.target.value, 10);
-                    setBestOfCount(nextBo);
-                    setChampionshipMatches(createSeriesGames('CG', nextBo));
-                  }}
-                  aria-label="Select Championship Best Of"
-                  className="py-2.5 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-bold"
-                >
-                  <option value={1}>Best of 1</option>
-                  <option value={3}>Best of 3</option>
-                  <option value={5}>Best of 5</option>
-                  <option value={7}>Best of 7</option>
-                </select>
-
-                <button
-                  onClick={simulateChampionship}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/25 transition cursor-pointer"
-                >
-                  <Play className="w-4 h-4" />
-                  <span>Simulate Best-of-{bestOfCount}</span>
-                </button>
-              </div>
-            </div>
-
-            {championshipSummary?.champion && (
-              <div className="rounded-3xl bg-gradient-to-r from-blue-700 via-blue-600 to-sky-600 p-6 sm:p-8 text-white shadow-xl flex flex-col sm:flex-row items-center justify-between gap-4">
-                <div className="flex items-center gap-4">
-                  <div className="w-14 h-14 rounded-2xl bg-white/20 flex items-center justify-center shrink-0">
-                    <Award className="w-8 h-8 text-white" />
-                  </div>
-                  <div>
-                    <div className="text-xs font-bold uppercase tracking-wider bg-white/20 px-3 py-0.5 rounded-full inline-block mb-1">
-                      Champions
-                    </div>
-                    <h3 className="text-2xl sm:text-3xl font-extrabold">
-                      {championshipSummary.champion.playerA} & {championshipSummary.champion.playerB}
-                    </h3>
-                    <p className="text-sm text-white/90 mt-0.5">
-                      {championshipSummary.champion.name} • Series: {championshipSummary.champion.seriesRecord} (Best of {bestOfCount})
-                    </p>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div className="space-y-4">
-              {championshipMatches.map((g, idx) => {
-                const s1 = parseInt(g.score1, 10);
-                const s2 = parseInt(g.score2, 10);
-                const hasWinner = !isNaN(s1) && !isNaN(s2) && s1 !== s2;
-                const t1Won = hasWinner && s1 > s2;
-                const t2Won = hasWinner && s2 > s1;
-
-                return (
-                  <div key={g.id} className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 p-5 shadow-xs">
-                    <div className="text-xs font-extrabold uppercase tracking-wider text-blue-600 dark:text-blue-400 mb-3">
-                      Game {g.gameNumber} of Best of {bestOfCount}
-                    </div>
-                    <div className="grid grid-cols-1 md:grid-cols-11 gap-4 items-center">
-                      <div className={`md:col-span-5 p-4 rounded-2xl border ${t1Won ? 'border-emerald-400 bg-emerald-50/40 dark:bg-emerald-950/20' : 'border-slate-200 dark:border-slate-800'}`}>
-                        <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-xs font-bold uppercase text-slate-500">{championshipTeams.team1.name}</span>
-                            <AltSwapBadge note={championshipTeams.team1.swapNote} />
-                          </div>
                           <input
-                            type="text"
-                            inputMode="numeric"
-                            maxLength={3}
-                            value={g.score1}
-                            onChange={(e) => handleChampionshipScoreChange(idx, 'score1', e.target.value)}
+                            type="number"
+                            min={0}
+                            max={99}
                             placeholder="0"
-                            className="w-14 h-11 text-center font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                            value={sf.scores.score1}
+                            onChange={(e) => {
+                              const val =
+                                e.target.value === ''
+                                  ? ''
+                                  : Math.max(0, Math.min(99, parseInt(e.target.value, 10) || 0));
+                              setSfScores((prev) => ({
+                                ...prev,
+                                [sf.key]: { ...prev[sf.key], score1: val },
+                              }));
+                            }}
+                            className={`w-16 h-14 rounded-xl text-center font-mono font-bold text-xl focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
+                              t1Won
+                                ? 'bg-emerald-500 text-slate-950'
+                                : 'bg-slate-800 text-white border border-slate-700'
+                            }`}
                           />
-                        </div>
-                        <div className="text-sm font-bold flex items-center justify-between">
-                          <span>{championshipTeams.team1.playerA} & {championshipTeams.team1.playerB}</span>
-                          {t1Won && <span className="text-xs text-emerald-600 font-extrabold">WIN</span>}
                         </div>
                       </div>
 
-                      <div className="md:col-span-1 text-center font-extrabold text-xs text-slate-400">VS</div>
+                      <div className="flex items-center justify-center">
+                        <span className="px-3 py-0.5 rounded-full bg-slate-800 text-[11px] font-bold text-slate-400 tracking-widest">
+                          VERSUS
+                        </span>
+                      </div>
 
-                      <div className={`md:col-span-5 p-4 rounded-2xl border ${t2Won ? 'border-emerald-400 bg-emerald-50/40 dark:bg-emerald-950/20' : 'border-slate-200 dark:border-slate-800'}`}>
-                        <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-xs font-bold uppercase text-slate-500">{championshipTeams.team2.name}</span>
-                            <AltSwapBadge note={championshipTeams.team2.swapNote} />
+                      {/* Pair 2 */}
+                      <div
+                        className={`p-4 rounded-xl border transition-all ${
+                          t2Won
+                            ? 'bg-emerald-950/30 border-emerald-500/50 shadow-md shadow-emerald-950/30'
+                            : 'bg-slate-950 border-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="space-y-2 flex-1">
+                            {sf.match.team2.map((player) => (
+                              <div key={player.id} className="flex items-center gap-2.5">
+                                <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-xs font-bold">
+                                  #{player.rank}
+                                </span>
+                                <span className="font-semibold text-sm text-white">
+                                  {player.name}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded text-xs font-extrabold ${
+                                    player.role === 'A'
+                                      ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                                      : 'bg-purple-500/20 text-purple-300 border border-purple-500/40'
+                                  }`}
+                                >
+                                  ({player.role})
+                                </span>
+                              </div>
+                            ))}
                           </div>
+
                           <input
-                            type="text"
-                            inputMode="numeric"
-                            maxLength={3}
-                            value={g.score2}
-                            onChange={(e) => handleChampionshipScoreChange(idx, 'score2', e.target.value)}
+                            type="number"
+                            min={0}
+                            max={99}
                             placeholder="0"
-                            className="w-14 h-11 text-center font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                            value={sf.scores.score2}
+                            onChange={(e) => {
+                              const val =
+                                e.target.value === ''
+                                  ? ''
+                                  : Math.max(0, Math.min(99, parseInt(e.target.value, 10) || 0));
+                              setSfScores((prev) => ({
+                                ...prev,
+                                [sf.key]: { ...prev[sf.key], score2: val },
+                              }));
+                            }}
+                            className={`w-16 h-14 rounded-xl text-center font-mono font-bold text-xl focus:outline-none focus:ring-2 focus:ring-emerald-500 ${
+                              t2Won
+                                ? 'bg-emerald-500 text-slate-950'
+                                : 'bg-slate-800 text-white border border-slate-700'
+                            }`}
                           />
                         </div>
-                        <div className="text-sm font-bold flex items-center justify-between">
-                          <span>{championshipTeams.team2.playerA} & {championshipTeams.team2.playerB}</span>
-                          {t2Won && <span className="text-xs text-emerald-600 font-extrabold">WIN</span>}
-                        </div>
+                      </div>
+
+                      {/* Advancing Preview Footer */}
+                      <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between text-xs">
+                        <span className="text-slate-400">Advancing to Championship:</span>
+                        {sf.match.winner ? (
+                          <span className="font-semibold text-emerald-300">
+                            {sf.match.winner.playerA.name} (A) &amp; {sf.match.winner.playerB.name}{' '}
+                            (B)
+                          </span>
+                        ) : (
+                          <span className="text-slate-500 italic">Enter final score above</span>
+                        )}
                       </div>
                     </div>
                   </div>
                 );
               })}
             </div>
+          </div>
+        )}
+
+        {/* ==================== TAB 4: CHAMPIONSHIP FINALE ==================== */}
+        {activeTab === 'championship' && (
+          <div className="max-w-4xl mx-auto space-y-6">
+            {!championshipMatchup ? (
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center space-y-4">
+                <div className="w-14 h-14 rounded-2xl bg-slate-800 mx-auto flex items-center justify-center">
+                  <Swords className="w-7 h-7 text-amber-400" />
+                </div>
+                <h2 className="text-xl font-bold text-white">
+                  Awaiting Semifinal Results
+                </h2>
+                <p className="text-sm text-slate-400 max-w-md mx-auto">
+                  Complete both Semifinal G1 and Semifinal G2 first. The Championship pairs{' '}
+                  <strong className="text-sky-300">G1 Winner (A) &amp; G2 Winner (A)</strong>{' '}
+                  against{' '}
+                  <strong className="text-purple-300">G1 Winner (B) &amp; G2 Winner (B)</strong>.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('semifinals')}
+                  className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm"
+                >
+                  Go to Semifinals
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* Celebratory Champion Banner when decided */}
+                {championshipMatchup.champions && (
+                  <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-amber-500/20 via-slate-900 to-emerald-500/20 border-2 border-amber-400/60 p-6 sm:p-8 text-center shadow-2xl shadow-amber-950/40">
+                    <div className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-amber-400 text-slate-950 font-extrabold text-xs uppercase tracking-wider mb-4 shadow-md">
+                      <Trophy className="w-4 h-4" />
+                      Tournament Champions
+                    </div>
+
+                    <h2 className="text-2xl sm:text-4xl font-black text-white tracking-tight">
+                      {championshipMatchup.champions.players[0].name}{' '}
+                      <span className="text-amber-400">&amp;</span>{' '}
+                      {championshipMatchup.champions.players[1].name}
+                    </h2>
+
+                    <div className="mt-4 flex flex-wrap items-center justify-center gap-3 text-xs sm:text-sm">
+                      {championshipMatchup.champions.players.map((champ) => (
+                        <span
+                          key={champ.id}
+                          className="px-3 py-1 rounded-xl bg-slate-950/80 border border-amber-400/30 text-amber-200 font-medium"
+                        >
+                          Seed #{champ.rank} • {champ.sourceGame} ({champ.role})
+                        </span>
+                      ))}
+                      <span className="px-3 py-1 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-mono font-bold">
+                        Final Score: {championshipMatchup.champions.score}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Championship Match Card */}
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-2xl">
+                  <div className="bg-gradient-to-r from-amber-500/15 via-slate-800/80 to-amber-500/15 px-6 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                        <Award className="w-5 h-5 text-amber-400" />
+                        Championship Finale — Cross-Paired A vs B
+                      </h3>
+                      <p className="text-xs text-slate-400">
+                        G1 &amp; G2 Winners (A) vs G1 &amp; G2 Winners (B)
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="p-6 space-y-5">
+                    {/* Team A: G1 Winner (A) & G2 Winner (A) */}
+                    <div
+                      className={`p-5 rounded-2xl border transition-all ${
+                        champScore.score1 !== '' &&
+                        champScore.score2 !== '' &&
+                        Number(champScore.score1) > Number(champScore.score2)
+                          ? 'bg-amber-500/10 border-amber-400/60 shadow-lg'
+                          : 'bg-slate-950 border-slate-800'
+                      }`}
+                    >
+                      <div className="text-xs font-bold uppercase tracking-wider text-sky-400 mb-3">
+                        Team A — Semifinal Winners (A)
+                      </div>
+                      <div className="flex items-center justify-between gap-4">
+                        <div className="space-y-2.5 flex-1">
+                          {championshipMatchup.teamA.map((player) => (
+                            <div
+                              key={player.id}
+                              className="flex flex-wrap items-center gap-2.5"
+                            >
+                              <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-xs font-bold">
+                                Seed #{player.rank}
+                              </span>
+                              <span className="font-bold text-base text-white">
+                                {player.name}
+                              </span>
+                              <span className="px-2 py-0.5 rounded text-xs font-bold bg-sky-500/20 text-sky-300 border border-sky-500/30">
+                                {player.sourceGame} (A)
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+
+                        <input
+                          type="number"
+                          min={0}
+                          max={99}
+                          placeholder="0"
+                          value={champScore.score1}
+                          onChange={(e) => {
+                            const val =
+                              e.target.value === ''
+                                ? ''
+                                : Math.max(0, Math.min(99, parseInt(e.target.value, 10) || 0));
+                            setChampScore((prev) => ({ ...prev, score1: val }));
+                          }}
+                          className="w-20 h-16 rounded-xl bg-slate-800 border border-slate-700 text-center font-mono font-black text-2xl text-white focus:outline-none focus:ring-2 focus:ring-amber-400"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-center">
+                      <span className="px-4 py-1 rounded-full bg-slate-800 text-xs font-black text-amber-400 tracking-widest border border-slate-700">
+                        CHAMPIONSHIP VS
+                      </span>
+                    </div>
+
+                    {/* Team B: G1 Winner (B) & G2 Winner (B) */}
+                    <div
+                      className={`p-5 rounded-2xl border transition-all ${
+                        champScore.score1 !== '' &&
+                        champScore.score2 !== '' &&
+                        Number(champScore.score2) > Number(champScore.score1)
+                          ? 'bg-amber-500/10 border-amber-400/60 shadow-lg'
+                          : 'bg-slate-950 border-slate-800'
+                      }`}
+                    >
+                      <div className="text-xs font-bold uppercase tracking-wider text-purple-400 mb-3">
+                        Team B — Semifinal Winners (B)
+                      </div>
+                      <div className="flex items-center justify-between gap-4">
+                        <div className="space-y-2.5 flex-1">
+                          {championshipMatchup.teamB.map((player) => (
+                            <div
+                              key={player.id}
+                              className="flex flex-wrap items-center gap-2.5"
+                            >
+                              <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-xs font-bold">
+                                Seed #{player.rank}
+                              </span>
+                              <span className="font-bold text-base text-white">
+                                {player.name}
+                              </span>
+                              <span className="px-2 py-0.5 rounded text-xs font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30">
+                                {player.sourceGame} (B)
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+
+                        <input
+                          type="number"
+                          min={0}
+                          max={99}
+                          placeholder="0"
+                          value={champScore.score2}
+                          onChange={(e) => {
+                            const val =
+                              e.target.value === ''
+                                ? ''
+                                : Math.max(0, Math.min(99, parseInt(e.target.value, 10) || 0));
+                            setChampScore((prev) => ({ ...prev, score2: val }));
+                          }}
+                          className="w-20 h-16 rounded-xl bg-slate-800 border border-slate-700 text-center font-mono font-black text-2xl text-white focus:outline-none focus:ring-2 focus:ring-amber-400"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         )}
       </main>
